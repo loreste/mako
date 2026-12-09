@@ -1,0 +1,65 @@
+// Regression (native backend): `let grown = append(xs, v)` on slices of
+// struct-payload values used to shallow-clone the source slice, so grown and
+// xs shared heap payload blocks. Both were dropped at scope exit — a
+// double-free abort. Fixed by deep-cloning through the typed clone/drop.
+pack main
+
+fn test_option_slice_let_bind_append() {
+    let xs: []Option[string] = [Some("a"), Some("b"), None]
+    let grown = append(xs, Some("c"))
+    assert(len(grown) == 4)
+    match grown[0] {
+        Some(s) => assert(s == "a"),
+        None => assert(false),
+    }
+    match grown[3] {
+        Some(s) => assert(s == "c"),
+        None => assert(false),
+    }
+    assert(len(xs) == 3)
+}
+
+fn test_result_slice_let_bind_append() {
+    let xs: []Result[int, string] = [Ok(1), Err("e")]
+    let grown = append(xs, Ok(2))
+    assert(len(grown) == 3)
+    match grown[0] {
+        Ok(v) => assert(v == 1),
+        Err(_) => assert(false),
+    }
+    match grown[2] {
+        Ok(v) => assert(v == 2),
+        Err(_) => assert(false),
+    }
+    assert(len(xs) == 2)
+}
+
+fn test_option_slice_view_append_let_bind() {
+    let xs: []Option[string] = [Some("a"), Some("b"), None]
+    let view = xs[0:2]
+    let grown = append(view, Some("c"))
+    assert(len(grown) == 3)
+    match grown[0] {
+        Some(s) => assert(s == "a"),
+        None => assert(false),
+    }
+    match grown[2] {
+        Some(s) => assert(s == "c"),
+        None => assert(false),
+    }
+    assert(len(xs) == 3)
+}
+
+fn test_option_slice_in_place_append_is_moved() {
+    let mut xs: []Option[string] = [Some("a")]
+    xs = append(xs, Some("b"))
+    assert(len(xs) == 2)
+    match xs[0] {
+        Some(s) => assert(s == "a"),
+        None => assert(false),
+    }
+    match xs[1] {
+        Some(s) => assert(s == "b"),
+        None => assert(false),
+    }
+}

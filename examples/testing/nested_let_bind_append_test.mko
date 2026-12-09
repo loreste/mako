@@ -1,0 +1,51 @@
+// Regression (C + native backends): `let grown = append(xs, v)` on nested
+// slices ([][]int / [][]string) used to retain a plain-malloc'd outer buffer
+// (C backend crash) or shallow-clone the outer slab (native backend, shared
+// inner elements → double-free). Outer buffers are RC-tracked everywhere now
+// and both backends deep-clone the outer elements.
+pack main
+
+struct Point { x: int, y: int }
+
+fn test_nested_int_let_bind_append() {
+    let xs: [][]int = [[1, 2], [3, 4], [5]]
+    let grown = append(xs, [6, 7])
+    assert(len(grown) == 4)
+    assert(grown[0][1] == 2)
+    assert(grown[2][0] == 5)
+    assert(len(xs) == 3)
+    assert(xs[0][0] == 1)
+}
+
+fn test_nested_string_let_bind_append() {
+    let xs: [][]string = [["a", "b"], ["c"]]
+    let grown = append(xs, ["d"])
+    assert(len(grown) == 3)
+    assert(grown[0][1] == "b")
+    assert(len(xs) == 2)
+    assert(xs[0][0] == "a")
+}
+
+fn test_maps_values_clones_nested_slices() {
+    let mut m = make(map[string][]int)
+    m["a"] = [1, 2]
+    m["b"] = [3]
+    let vs = maps_values(m)
+    assert(len(vs) == 2)
+    let mut sum = 0
+    for _, row in range vs {
+        for _, v in range row {
+            sum = sum + v
+        }
+    }
+    assert(sum == 6)
+}
+
+fn test_maps_values_struct_key_clones_nested_slices() {
+    let mut m = make(map[Point][]int)
+    let p = Point { x: 1, y: 0 }
+    m[p] = [7, 8]
+    let vs = maps_values(m)
+    assert(len(vs) == 1)
+    assert(vs[0][1] == 8)
+}

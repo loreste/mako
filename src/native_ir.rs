@@ -10840,10 +10840,12 @@ impl<'a> FunctionLowerer<'a> {
                             } else {
                                 self.emit_clone(v, Type::Struct(sid))
                             };
+                            let vkind = self.const_int(2, Type::I64);
+                            let (nf, sm, nm, nfp, nsp) = self.struct_key_meta(sid);
                             self.emit(Inst::Call {
                                 out: Some(out),
-                                function: "mako_native_ptr_slice_append".into(),
-                                args: vec![s, owned_elem],
+                                function: "mako_native_ptr_slice_append_typed".into(),
+                                args: vec![s, owned_elem, vkind, nf, sm, nm, nfp, nsp],
                                 ret: Some(Type::StructSlice(sid)),
                             });
                             return Ok((out, Type::StructSlice(sid), true));
@@ -10857,10 +10859,12 @@ impl<'a> FunctionLowerer<'a> {
                             } else {
                                 v
                             };
+                            let (vkind, vnf, vsm, vnm, vnfp, vnsp) =
+                                self.struct_map_value_meta(vk);
                             self.emit(Inst::Call {
                                 out: Some(out),
-                                function: "mako_native_ptr_slice_append".into(),
-                                args: vec![s, owned_elem],
+                                function: "mako_native_ptr_slice_append_typed".into(),
+                                args: vec![s, owned_elem, vkind, vnf, vsm, vnm, vnfp, vnsp],
                                 ret: Some(Type::PtrSlice(vk)),
                             });
                             return Ok((out, Type::PtrSlice(vk), true));
@@ -11014,6 +11018,39 @@ impl<'a> FunctionLowerer<'a> {
                 if (function == "maps_values" || function == "map_values") && args.len() == 1 {
                     let (m, mt, mo) = self.lower_expr(&args[0])?;
                     let out = self.value();
+                    // Flat (non-struct-key) pointer-slice maps: cloned elements
+                    // so the returned outer slab is fully owned (dropped at
+                    // scope exit without borrowing map-owned storage).
+                    let flat_slice_vk: Option<MapValKind> = match mt {
+                        Type::MapIPtr(vk) | Type::MapSPtr(vk) => match vk {
+                            MapValKind::IntSlice
+                            | MapValKind::StrSlice
+                            | MapValKind::FloatSlice
+                            | MapValKind::StructSlice(_)
+                            | MapValKind::ByteSlice
+                            | MapValKind::BoolSlice => Some(vk),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(vk) = flat_slice_vk {
+                        let (vkind, vnf, vsm, vnm, vnfp, vnsp) = self.struct_map_value_meta(vk);
+                        let ret_ty = Type::PtrSlice(vk);
+                        let function = match mt {
+                            Type::MapIPtr(_) => "mako_native_maps_values_ii_as_ptr_slice_typed",
+                            _ => "mako_native_maps_values_si_ptr_typed",
+                        };
+                        self.emit(Inst::Call {
+                            out: Some(out),
+                            function: function.into(),
+                            args: vec![m, vkind, vnf, vsm, vnm, vnfp, vnsp],
+                            ret: Some(ret_ty),
+                        });
+                        if mo {
+                            self.emit_drop(m, mt);
+                        }
+                        return Ok((out, ret_ty, true));
+                    }
                     if let Type::MapIPtr(vk) = mt {
                         let ret_ty = match vk {
                             MapValKind::StructKeyStr(_) => Some(Type::StrSlice),
@@ -34644,7 +34681,21 @@ impl<'a> FunctionLowerer<'a> {
                 ret: None,
             }),
             Type::PtrSlice(vk) => {
-                if matches!(vk, MapValKind::OwnedOpaque(_)) || vk.channel_ownership_kind() != 0 {
+                // Struct-element slabs are freed through the typed drop, which
+                // recurses into nested owned fields (plain free() would leak
+                // the payload strings) — same contract as StructSlice.
+                if matches!(
+                    vk,
+                    MapValKind::Struct(_)
+                        | MapValKind::StructSlice(_)
+                        | MapValKind::IntSlice
+                        | MapValKind::StrSlice
+                        | MapValKind::FloatSlice
+                        | MapValKind::ByteSlice
+                        | MapValKind::BoolSlice
+                ) || matches!(vk, MapValKind::OwnedOpaque(_))
+                    || vk.channel_ownership_kind() != 0
+                {
                     let (vkind, vnf, vsm, vnm, vnfp, vnsp) = self.struct_map_value_meta(vk);
                     self.emit(Inst::Call {
                         out: None,
@@ -34653,14 +34704,9 @@ impl<'a> FunctionLowerer<'a> {
                         ret: None,
                     });
                 } else {
-                    let free_elems = matches!(vk.to_type(), Type::Struct(_));
                     self.emit(Inst::Call {
                         out: None,
-                        function: if free_elems {
-                            "mako_native_ptr_slice_drop_free_elems".into()
-                        } else {
-                            "mako_native_ptr_slice_drop".into()
-                        },
+                        function: "mako_native_ptr_slice_drop".into(),
                         args: vec![value],
                         ret: None,
                     });
@@ -35212,6 +35258,8 @@ impl<'a> FunctionLowerer<'a> {
             MapValKind::StrSlice | MapValKind::StructKeyStrSlice(_) => (4, None),
             MapValKind::FloatSlice | MapValKind::StructKeyFloatSlice(_) => (5, None),
             MapValKind::StructSlice(id) | MapValKind::StructKeyStructSlice(_, id) => (6, Some(id)),
+            // Nested byte/bool slices: shared byte-slice ABI (typed clone/drop).
+            MapValKind::ByteSlice | MapValKind::BoolSlice => (12, None),
             MapValKind::OwnedOpaque(OpaqueKind::Interface)
             | MapValKind::StructKeyOwnedOpaque(_, OpaqueKind::Interface) => (7, None),
             MapValKind::OwnedOpaque(OpaqueKind::HttpRequest)
@@ -35892,6 +35940,29 @@ impl<'a> FunctionLowerer<'a> {
                 args: vec![value],
                 ret: Some(ty),
             }),
+            // Struct-element pointer slices ([]Option[T], []Result[..], …)
+            // need a deep clone: a plain slab copy would make the clone and
+            // the source share heap struct blocks, double-freeing on drop.
+            Type::PtrSlice(vk)
+                if matches!(
+                    vk,
+                    MapValKind::Struct(_)
+                        | MapValKind::StructSlice(_)
+                        | MapValKind::IntSlice
+                        | MapValKind::StrSlice
+                        | MapValKind::FloatSlice
+                        | MapValKind::ByteSlice
+                        | MapValKind::BoolSlice
+                ) =>
+            {
+                let (vkind, vnf, vsm, vnm, vnfp, vnsp) = self.struct_map_value_meta(vk);
+                self.emit(Inst::Call {
+                    out: Some(out),
+                    function: "mako_native_ptr_slice_clone_typed".into(),
+                    args: vec![value, vkind, vnf, vsm, vnm, vnfp, vnsp],
+                    ret: Some(ty),
+                });
+            }
             Type::PtrSlice(vk)
                 if matches!(vk, MapValKind::OwnedOpaque(_)) || vk.channel_ownership_kind() != 0 =>
             {

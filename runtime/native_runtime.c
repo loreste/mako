@@ -1880,6 +1880,9 @@ static void mako_native_struct_map_value_drop(
         case 8:
             mako_native_http_request_drop_ptr(value);
             break;
+        case 12:
+            mako_native_byte_slice_drop_ptr((MakoNativeByteSlice *)(intptr_t)value);
+            break;
         case 9:
         case 10:
         case 11:
@@ -1923,6 +1926,10 @@ static int64_t mako_native_struct_map_value_clone(
                 nest_mask, nest_nf_pack, nest_sm_pack
             );
         }
+        case 12:
+            return (int64_t)(intptr_t)mako_native_byte_slice_clone_ptr(
+                (MakoNativeByteSlice *)(intptr_t)value
+            );
         case 7:
             return (int64_t)(intptr_t)mako_native_iface_clone(
                 (void *)(intptr_t)value
@@ -3060,7 +3067,11 @@ void mako_native_ptr_slice_set(MakoNativePtrSlice *s, int64_t i, void *elem) {
     s->data[i] = elem;
 }
 
-MakoNativePtrSlice *mako_native_ptr_slice_append(MakoNativePtrSlice *s, void *elem) {
+MakoNativePtrSlice *mako_native_ptr_slice_append_typed(
+    MakoNativePtrSlice *s, void *elem, int64_t value_kind,
+    int64_t nfields, int64_t str_mask, int64_t nest_mask,
+    int64_t nest_nf_pack, int64_t nest_sm_pack
+) {
     if (!s) abort();
     if (s->owned && s->len < s->cap) {
         s->data[s->len++] = elem;
@@ -3069,7 +3080,16 @@ MakoNativePtrSlice *mako_native_ptr_slice_append(MakoNativePtrSlice *s, void *el
     size_t ncap = s->cap ? s->cap * 2 : 4;
     if (ncap < s->len + 1) ncap = s->len + 1;
     MakoNativePtrSlice *out = mako_native_ptr_slice_make((int64_t)s->len + 1, (int64_t)ncap);
-    for (size_t i = 0; i < s->len; ++i) out->data[i] = s->data[i];
+    if (s->owned) {
+        for (size_t i = 0; i < s->len; ++i) out->data[i] = s->data[i];
+    } else {
+        for (size_t i = 0; i < s->len; ++i) {
+            out->data[i] = (void *)(intptr_t)mako_native_struct_map_value_clone(
+                (int64_t)(intptr_t)s->data[i], value_kind, nfields, str_mask,
+                nest_mask, nest_nf_pack, nest_sm_pack
+            );
+        }
+    }
     out->data[s->len] = elem;
     if (s->owned) {
         free(s->data);
@@ -3078,6 +3098,10 @@ MakoNativePtrSlice *mako_native_ptr_slice_append(MakoNativePtrSlice *s, void *el
         free(s);
     }
     return out;
+}
+
+MakoNativePtrSlice *mako_native_ptr_slice_append(MakoNativePtrSlice *s, void *elem) {
+    return mako_native_ptr_slice_append_typed(s, elem, 0, 0, 0, 0, 0, 0);
 }
 
 void mako_native_ptr_slice_drop(MakoNativePtrSlice *s) {
@@ -3155,6 +3179,63 @@ MakoNativePtrSlice *mako_native_maps_values_si_ptr(const MakoNativeMapSI *m) {
     return out;
 }
 
+/* maps_values for flat pointer-value maps (map[int|string|float][]T, …).
+ * Clones every value like maps_values_struct_key does, so the returned outer
+ * slab is fully owned and its drop frees nothing borrowed by the map. */
+MakoNativePtrSlice *mako_native_maps_values_ii_as_ptr_slice_typed(
+    const MakoNativeMapII *m, int64_t val_kind, int64_t val_nfields,
+    int64_t val_str_mask, int64_t val_nest_mask,
+    int64_t val_nest_nf_pack, int64_t val_nest_sm_pack
+) {
+    int64_t n = (int64_t)mako_native_map_ii_len(m);
+    MakoNativePtrSlice *out = mako_native_ptr_slice_make(n, n);
+    if (!m || !n || !out) return out;
+    const uint8_t *state = mako_native_map_ii_state(m);
+    const int64_t *vals = mako_native_map_ii_vals(m);
+    size_t j = 0;
+    for (size_t i = 0; i < m->cap; ++i) {
+        if (state[i] == MAKO_NMAP_FULL) {
+            int64_t value = vals[i];
+            if (val_kind > 0) {
+                value = mako_native_struct_map_value_clone(
+                    value, val_kind, val_nfields, val_str_mask,
+                    val_nest_mask, val_nest_nf_pack, val_nest_sm_pack
+                );
+            }
+            mako_native_ptr_slice_set(out, (int64_t)j, (void *)(uintptr_t)value);
+            j++;
+        }
+    }
+    out->len = j;
+    return out;
+}
+
+MakoNativePtrSlice *mako_native_maps_values_si_ptr_typed(
+    const MakoNativeMapSI *m, int64_t val_kind, int64_t val_nfields,
+    int64_t val_str_mask, int64_t val_nest_mask,
+    int64_t val_nest_nf_pack, int64_t val_nest_sm_pack
+) {
+    int64_t n = m ? (int64_t)m->len : 0;
+    MakoNativePtrSlice *out = mako_native_ptr_slice_make(n, n);
+    if (!m || !n || !out) return out;
+    size_t j = 0;
+    for (size_t i = 0; i < m->cap; ++i) {
+        if (m->state[i] == MAKO_NMAP_FULL) {
+            int64_t value = m->vals[i];
+            if (val_kind > 0) {
+                value = mako_native_struct_map_value_clone(
+                    value, val_kind, val_nfields, val_str_mask,
+                    val_nest_mask, val_nest_nf_pack, val_nest_sm_pack
+                );
+            }
+            mako_native_ptr_slice_set(out, (int64_t)j, (void *)(uintptr_t)value);
+            j++;
+        }
+    }
+    out->len = j;
+    return out;
+}
+
 // maps_values for map[int]* pointer maps (MapIPtr).
 MakoNativePtrSlice *mako_native_maps_values_ii_as_ptr_slice(const MakoNativeMapII *m) {
     int64_t n = (int64_t)mako_native_map_ii_len(m);
@@ -3190,8 +3271,10 @@ MakoNativeStructSlice *mako_native_maps_values_struct_key(
     for (size_t i = 0; i < m->cap; ++i) {
         if (m->state[i] == MAKO_NMAP_FULL) {
             int64_t value = m->vals[i];
-            /* Slice values remain shared views, matching ordinary maps_values. */
-            if (val_kind < 3 || val_kind > 6) {
+            /* Map values are cloned into the returned owned outer slab — the
+             * caller's IR marks the result owned and drops it at scope exit.
+             * Borrowed views would be double-freed once a drop runs. */
+            if (val_kind > 0) {
                 value = mako_native_struct_map_value_clone(
                     value, val_kind, val_nfields, val_str_mask,
                     val_nest_mask, val_nest_nf_pack, val_nest_sm_pack

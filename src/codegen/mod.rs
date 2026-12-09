@@ -5325,9 +5325,9 @@ impl Codegen {
     }
 
     fn slice_backing_release(cty: &str) -> &'static str {
+        // Nested [][]T outer buffers are RC-tracked (same as direct slices);
+        // only direct-POD RawArray-style slices keep bare free.
         match cty {
-            "MakoArr_arr_int" | "MakoArr_arr_string" | "MakoArr_arr_float" | "MakoArr_arr_bool"
-            | "MakoArr_arr_byte" => "free",
             _ => "mako_rc_release",
         }
     }
@@ -6378,13 +6378,18 @@ impl Codegen {
             self.line(&format!("{arr_ty} {tmp} = mako_arr_{sn}_make(0, 0);"));
             return (arr_ty, tmp);
         }
-        self.line(&format!("{sn} {lit}[{}] ;", elems.len()));
+        let elem_c_ty = self
+            .enums
+            .get(sn)
+            .map(|e| e.c_name.clone())
+            .unwrap_or_else(|| sn.to_string());
+        self.line(&format!("{elem_c_ty} {lit}[{}] ;", elems.len()));
         for (i, e) in elems.iter().enumerate() {
             let (_, v) = self.emit_expr(e);
             self.line(&format!("{lit}[{i}] = {v};"));
         }
         self.line(&format!(
-            "{arr_ty} {tmp} = mako_arr_{sn}_of((const {sn} *){lit}, {});",
+            "{arr_ty} {tmp} = mako_arr_{sn}_of((const {elem_c_ty} *){lit}, {});",
             elems.len()
         ));
         (arr_ty, tmp)
@@ -7246,6 +7251,14 @@ impl Codegen {
         );
         let _ = writeln!(
             self.out,
+            "static inline {arr} mako_arr_{short}_clone({arr} a) {{ if (a.cap > 0 && a.data) mako_rc_retain(a.data); return a; }}"
+        );
+        let _ = writeln!(
+            self.out,
+            "static inline {arr} mako_arr_{short}_of(const {c_ty} *vals, size_t n) {{ {arr} a = mako_arr_{short}_make((int64_t)n, (int64_t)n); if (n && vals) memcpy(a.data, vals, n * sizeof({c_ty})); return a; }}"
+        );
+        let _ = writeln!(
+            self.out,
             "static inline int64_t mako_arr_{short}_len({arr} a) {{ return (int64_t)a.len; }}"
         );
         let _ = writeln!(
@@ -7300,6 +7313,7 @@ impl Codegen {
         let _ = writeln!(self.out, "    }}");
         let _ = writeln!(self.out, "    s.data[s.len++] = v; return s;");
         let _ = writeln!(self.out, "}}");
+        self.emit_arr_slice_expr_helper(&arr, &format!("mako_arr_{short}"));
         // Nested [][]Enum
         self.emit_nested_arr_helpers(&format!("arr_{short}"), &arr);
 
@@ -7873,6 +7887,7 @@ impl Codegen {
             );
             let _ = writeln!(self.out, "    return a;");
             let _ = writeln!(self.out, "}}");
+            self.emit_arr_slice_expr_helper(&arr_c, &format!("mako_arr_iface_{iname}"));
             let _ = writeln!(self.out);
         }
     }
@@ -8419,17 +8434,22 @@ impl Codegen {
         // in s.data are now orphaned and must be freed.
         let struct_field_frees = self.struct_own_field_frees(&c_name);
         if !struct_field_frees.is_empty() {
-            let _ = writeln!(self.out, "        if (!mako_rc_shared(s.data)) {{");
+            let _ = writeln!(self.out, "        if (s.cap > 0 && s.data) {{");
+            let _ = writeln!(self.out, "            if (!mako_rc_shared(s.data)) {{");
             let _ = writeln!(
                 self.out,
-                "            for (size_t i = 0; i < s.len; i++) {{"
+                "                for (size_t i = 0; i < s.len; i++) {{"
             );
             for (path, free_fn) in &struct_field_frees {
-                let _ = writeln!(self.out, "                {free_fn}(s.data[i].{path});");
+                let _ = writeln!(
+                    self.out,
+                    "                    {free_fn}(s.data[i].{path});"
+                );
             }
+            let _ = writeln!(self.out, "                }}");
             let _ = writeln!(self.out, "            }}");
+            let _ = writeln!(self.out, "            mako_rc_release(s.data);");
             let _ = writeln!(self.out, "        }}");
-            let _ = writeln!(self.out, "        mako_rc_release(s.data);");
         }
         let _ = writeln!(self.out, "        s.data = nd;");
         let _ = writeln!(self.out, "        s.cap = ncap;");
@@ -8438,6 +8458,7 @@ impl Codegen {
         let _ = writeln!(self.out, "    s.len++;");
         let _ = writeln!(self.out, "    return s;");
         let _ = writeln!(self.out, "}}");
+        self.emit_arr_slice_expr_helper(&arr, &format!("mako_arr_{c_name}"));
         let _ = writeln!(
             self.out,
             "static inline {arr} mako_arr_{c_name}_arena_append(MakoArena *arena, {arr} s, {c_name} v) {{"
@@ -8642,14 +8663,52 @@ impl Codegen {
             self.out,
             "        if (s.len) memcpy(nd, s.data, s.len * sizeof({elem_c}));"
         );
-        if matches!(elem_c, "MakoChan*" | "MakoChanStr*" | "MakoChanPtr*") {
-            let clone = Self::own_clone_fn(elem_c).expect("channel clone");
-            let _ = writeln!(self.out, "        if (mako_rc_shared(s.data)) {{");
+        if let Some(clone) = Self::own_clone_fn(elem_c) {
+            let _ = writeln!(self.out, "        if (s.cap == 0 || mako_rc_shared(s.data)) {{");
             let _ = writeln!(
                 self.out,
                 "            for (size_t i = 0; i < s.len; ++i) nd[i] = {clone}(nd[i]);"
             );
             let _ = writeln!(self.out, "        }}");
+        } else if tag == "opt_string" {
+            let _ = writeln!(self.out, "        if (s.cap == 0 || mako_rc_shared(s.data)) {{");
+            let _ = writeln!(
+                self.out,
+                "            for (size_t i = 0; i < s.len; ++i) {{ if (nd[i].some) nd[i].ok_s = mako_str_clone(nd[i].ok_s); }}"
+            );
+            let _ = writeln!(self.out, "        }}");
+        } else if tag == "res_string" {
+            let _ = writeln!(self.out, "        if (s.cap == 0 || mako_rc_shared(s.data)) {{");
+            let _ = writeln!(
+                self.out,
+                "            for (size_t i = 0; i < s.len; ++i) {{ if (nd[i].ok) nd[i].ok_s = mako_str_clone(nd[i].ok_s); else if (nd[i].err_kind == 0) nd[i].err = mako_str_clone(nd[i].err); }}"
+            );
+            let _ = writeln!(self.out, "        }}");
+        } else if elem_c == "MakoResultInt" {
+            let _ = writeln!(self.out, "        if (s.cap == 0 || mako_rc_shared(s.data)) {{");
+            let _ = writeln!(
+                self.out,
+                "            for (size_t i = 0; i < s.len; ++i) {{ if (!nd[i].ok && nd[i].err_kind == 0) nd[i].err = mako_str_clone(nd[i].err); }}"
+            );
+            let _ = writeln!(self.out, "        }}");
+        } else if !struct_field_frees.is_empty() {
+            let struct_field_clones: Vec<(String, String)> = struct_field_frees
+                .iter()
+                .filter_map(|(path, _)| {
+                    self.struct_field_c_type(elem_c, path)
+                        .and_then(|fty| Self::own_clone_fn(&fty))
+                        .map(|clone_fn| (path.clone(), clone_fn))
+                })
+                .collect();
+            if !struct_field_clones.is_empty() {
+                let _ = writeln!(self.out, "        if (s.cap == 0 || mako_rc_shared(s.data)) {{");
+                let _ = writeln!(self.out, "            for (size_t i = 0; i < s.len; ++i) {{");
+                for (fname, cfn) in &struct_field_clones {
+                    let _ = writeln!(self.out, "                nd[i].{fname} = {cfn}(nd[i].{fname});");
+                }
+                let _ = writeln!(self.out, "            }}");
+                let _ = writeln!(self.out, "        }}");
+            }
         }
         let _ = writeln!(self.out, "        s.data = nd; s.cap = ncap;");
         let _ = writeln!(self.out, "    }}");
@@ -8669,28 +8728,25 @@ impl Codegen {
         );
         let _ = writeln!(self.out, "    return a;");
         let _ = writeln!(self.out, "}}");
+        self.emit_arr_slice_expr_helper(&mt, &pref);
+    }
+
+    fn emit_arr_slice_expr_helper(&mut self, arr: &str, fnp: &str) {
         let _ = writeln!(
             self.out,
-            "static inline {mt} {pref}_slice_expr({mt} s, int64_t low, int64_t high, int64_t max, int has_max) {{"
+            "static inline {arr} {fnp}_slice_expr({arr} s, int64_t low, int64_t high, int64_t max, int has_max) {{"
         );
         let _ = writeln!(self.out, "    int64_t len = (int64_t)s.len;");
-        let _ = writeln!(self.out, "    int64_t cap = (int64_t)s.cap;");
         let _ = writeln!(self.out, "    if (low < 0) low = 0;");
         let _ = writeln!(self.out, "    if (high < 0) high = 0;");
         let _ = writeln!(self.out, "    if (low > len) low = len;");
         let _ = writeln!(self.out, "    if (high > len) high = len;");
         let _ = writeln!(self.out, "    if (high < low) high = low;");
-        let _ = writeln!(self.out, "    {mt} out;");
+        let _ = writeln!(self.out, "    (void)max; (void)has_max;");
+        let _ = writeln!(self.out, "    {arr} out;");
         let _ = writeln!(self.out, "    out.data = s.data + (size_t)low;");
         let _ = writeln!(self.out, "    out.len = (size_t)(high - low);");
-        let _ = writeln!(self.out, "    if (has_max) {{");
-        let _ = writeln!(self.out, "        if (max < high) max = high;");
-        let _ = writeln!(self.out, "        if (max > cap) max = cap;");
-        let _ = writeln!(self.out, "        if (max < low) max = low;");
-        let _ = writeln!(self.out, "        out.cap = (size_t)(max - low);");
-        let _ = writeln!(self.out, "    }} else {{");
-        let _ = writeln!(self.out, "        out.cap = (size_t)(cap - low);");
-        let _ = writeln!(self.out, "    }}");
+        let _ = writeln!(self.out, "    out.cap = 0;");
         let _ = writeln!(self.out, "    return out;");
         let _ = writeln!(self.out, "}}");
     }
@@ -17819,7 +17875,11 @@ impl Codegen {
                 );
                 let as_struct_arr = match ann {
                     Some(TypeExpr::Array(inner)) => match inner.as_ref() {
-                        TypeExpr::Named(n) if self.structs.contains_key(n) => Some(n.clone()),
+                        TypeExpr::Named(n)
+                            if self.structs.contains_key(n) || self.enums.contains_key(n) =>
+                        {
+                            Some(n.clone())
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -40988,21 +41048,27 @@ impl Codegen {
                     // their last use, cloned when used later.
                     if self.structs.contains_key(ty0.as_str())
                         || self.structs.values().any(|s| s.c_name == ty0)
+                        || self.enums.values().any(|e| e.c_name == ty0)
                     {
-                        let sn = ty0.clone();
-                        let v0 = self.prepare_own_store_rhs(&elems[0], &sn, v0);
+                        let sn = self
+                            .enums
+                            .iter()
+                            .find(|(_, e)| e.c_name == ty0)
+                            .map(|(name, _)| name.clone())
+                            .unwrap_or_else(|| ty0.clone());
+                        let v0 = self.prepare_own_store_rhs(&elems[0], &ty0, v0);
                         let mut vals = vec![v0];
                         for e in elems.iter().skip(1) {
                             let (_, v) = self.emit_expr(e);
-                            let v = self.prepare_own_store_rhs(e, &sn, v);
+                            let v = self.prepare_own_store_rhs(e, &ty0, v);
                             vals.push(v);
                         }
                         let arr_ty = format!("MakoArr_{sn}");
                         let tmp = self.fresh("sarr");
                         let lit = self.fresh("slit");
-                        self.line(&format!("{sn} {lit}[] = {{ {} }};", vals.join(", ")));
+                        self.line(&format!("{ty0} {lit}[] = {{ {} }};", vals.join(", ")));
                         self.line(&format!(
-                            "{arr_ty} {tmp} = mako_arr_{sn}_of((const {sn} *){lit}, {});",
+                            "{arr_ty} {tmp} = mako_arr_{sn}_of((const {ty0} *){lit}, {});",
                             elems.len()
                         ));
                         return (arr_ty, tmp);

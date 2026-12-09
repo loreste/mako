@@ -1991,6 +1991,25 @@ fn emit_struct_clone(
                 )?;
                 fb.inst_results(call)[0]
             }
+            IrType::PtrSlice(native_ir::MapValKind::Struct(sid)) => {
+                // Struct-element slabs ([]Option[T], []Result[..]) must be
+                // deep-cloned element-by-element, not slab-copied.
+                let (nf, sm, nm, nfp, nsp) = compute_struct_key_meta(ir, *sid);
+                let vkind_v = fb.ins().iconst(types::I64, 2);
+                let nf_v = fb.ins().iconst(types::I64, nf);
+                let sm_v = fb.ins().iconst(types::I64, sm);
+                let nm_v = fb.ins().iconst(types::I64, nm);
+                let nfp_v = fb.ins().iconst(types::I64, nfp);
+                let nsp_v = fb.ins().iconst(types::I64, nsp);
+                let call = call_runtime_fn(
+                    fb,
+                    module,
+                    "mako_native_ptr_slice_clone_typed",
+                    &[loaded, vkind_v, nf_v, sm_v, nm_v, nfp_v, nsp_v],
+                    true,
+                )?;
+                fb.inst_results(call)[0]
+            }
             IrType::PtrSlice(vk)
                 if matches!(vk, native_ir::MapValKind::OwnedOpaque(_))
                     || vk.channel_ownership_kind() != 0 =>
@@ -2173,11 +2192,25 @@ fn emit_struct_drop(
                     false,
                 )?;
             }
-            IrType::PtrSlice(vk)
-                if matches!(
-                    vk,
-                    native_ir::MapValKind::Struct(_) | native_ir::MapValKind::NestedStruct(_)
-                ) =>
+            IrType::PtrSlice(native_ir::MapValKind::Struct(sid)) => {
+                // Struct-element slabs need the typed element drop (frees nested
+                // payloads and the blocks); plain free() would leak them.
+                let (nf, sm, nm, nfp, nsp) = compute_struct_key_meta(ir, *sid);
+                let vkind_v = fb.ins().iconst(types::I64, 2);
+                let nf_v = fb.ins().iconst(types::I64, nf);
+                let sm_v = fb.ins().iconst(types::I64, sm);
+                let nm_v = fb.ins().iconst(types::I64, nm);
+                let nfp_v = fb.ins().iconst(types::I64, nfp);
+                let nsp_v = fb.ins().iconst(types::I64, nsp);
+                call_runtime_fn(
+                    fb,
+                    module,
+                    "mako_native_ptr_slice_drop_typed",
+                    &[loaded, vkind_v, nf_v, sm_v, nm_v, nfp_v, nsp_v],
+                    false,
+                )?;
+            }
+            IrType::PtrSlice(native_ir::MapValKind::NestedStruct(_)) =>
             {
                 call_runtime_fn(
                     fb,

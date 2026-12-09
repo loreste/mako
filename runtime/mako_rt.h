@@ -1331,12 +1331,14 @@ static inline MakoString mako_str_array_get(MakoStrArray a, int64_t i) {
 
 static inline MakoStrArray mako_str_array_set_cow(MakoStrArray s, int64_t i, MakoString v) {
     if (i < 0 || (size_t)i >= s.len) mako_abort("string slice index out of bounds");
-    /* COW: if shared, detach before mutating */
-    if (mako_rc_shared(s.data)) {
-        MakoString *nd = (MakoString *)mako_rc_alloc(s.cap * sizeof(MakoString));
+    /* COW: if view or shared, detach before mutating */
+    if (s.cap == 0 || mako_rc_shared(s.data)) {
+        size_t ncap = s.cap ? s.cap : (s.len ? s.len : 1);
+        MakoString *nd = (MakoString *)mako_rc_alloc(ncap * sizeof(MakoString));
         for (size_t j = 0; j < s.len; j++) nd[j] = mako_str_clone(s.data[j]);
-        mako_rc_release(s.data);
+        if (s.cap > 0) mako_rc_release(s.data);
         s.data = nd;
+        s.cap = ncap;
     }
     MakoString old = s.data[i];
     s.data[i] = v;
@@ -1354,9 +1356,9 @@ static inline void mako_str_array_set(MakoStrArray a, int64_t i, MakoString v) {
 }
 
 static inline MakoStrArray mako_str_array_append(MakoStrArray s, MakoString v) {
-    /* COW: if shared or at capacity, allocate new refcounted backing. */
+    /* COW: if view, shared, or at capacity, allocate new refcounted backing. */
     if (MAKO_UNLIKELY(s.len + 1 > s.cap || mako_rc_shared(s.data))) {
-        int shared = mako_rc_shared(s.data);
+        int shared = (s.cap == 0) || mako_rc_shared(s.data);
         size_t ncap = s.cap;
         if (s.len + 1 > s.cap) ncap = s.cap ? s.cap * 2 : 1;
         if (ncap < s.len + 1) ncap = s.len + 1;
@@ -1837,452 +1839,127 @@ static inline MakoRawBoolArray mako_raw_bool_array_append(MakoRawBoolArray s, bo
     s.data = nd; s.cap = ncap; s.data[s.len++] = v; return s;
 }
 
-/* [](MakoIntArray) — nested slice */
-typedef struct {
-    MakoIntArray *data;
-    size_t len;
-    size_t cap;
-} MakoArr_arr_int;
-static inline MakoArr_arr_int mako_arr_arr_int_make(int64_t len, int64_t cap) {
-    if (len < 0) len = 0;
-    if (cap < len) cap = len;
-    MakoArr_arr_int a;
-    a.data = (MakoIntArray *)calloc((size_t)(cap ? cap : 1), sizeof(MakoIntArray));
-    a.len = (size_t)len;
-    a.cap = (size_t)(cap ? cap : 1);
-    return a;
-}
-static inline int64_t mako_arr_arr_int_len(MakoArr_arr_int a) { return (int64_t)a.len; }
-static inline int64_t mako_arr_arr_int_cap(MakoArr_arr_int a) { return (int64_t)a.cap; }
-static inline MakoIntArray mako_arr_arr_int_get(MakoArr_arr_int a, int64_t i) {
-    if (i < 0 || (size_t)i >= a.len) mako_abort("nested slice index out of bounds");
-    return a.data[i];
-}
-static inline void mako_arr_arr_int_set(MakoArr_arr_int a, int64_t i, MakoIntArray v) {
-    if (i < 0 || (size_t)i >= a.len) mako_abort("nested slice index out of bounds");
-    MakoIntArray old = a.data[i];
-    a.data[i] = v;
-    if (old.data != v.data) mako_int_array_free(old);
-    else if (old.cap > 0 && old.data && mako_rc_shared(old.data)) mako_rc_release(old.data);
-}
-static inline MakoArr_arr_int mako_arr_arr_int_append(MakoArr_arr_int s, MakoIntArray v) {
-    if (s.len + 1 > s.cap) {
-        size_t ncap = s.cap ? s.cap * 2 : 1;
-        if (ncap < s.len + 1) ncap = s.len + 1;
-        /* malloc+copy (not realloc): free-on-reassign of the old header must
-         * still see a valid outer buffer; realloc would free it under us. */
-        MakoIntArray *nd = (MakoIntArray *)malloc(ncap * sizeof(MakoIntArray));
-        if (!nd) mako_abort("append: out of memory");
-        if (s.len) memcpy(nd, s.data, s.len * sizeof(MakoIntArray));
-        s.data = nd;
-        s.cap = ncap;
-    }
-    s.data[s.len++] = v;
-    return s;
-}
-static inline MakoArr_arr_int mako_arr_arr_int_of(const MakoIntArray *vals, size_t n) {
-    MakoArr_arr_int a = mako_arr_arr_int_make((int64_t)n, (int64_t)n);
-    if (n) memcpy(a.data, vals, n * sizeof(MakoIntArray));
-    return a;
-}
-/* Free owning nested [][]int (and each inner owned header). Views: cap==0. */
-static inline void mako_arr_arr_int_free(MakoArr_arr_int a) {
-    if (!(a.cap > 0 && a.data)) return;
-    for (size_t i = 0; i < a.len; i++) mako_int_array_free(a.data[i]);
-    free(a.data);
-}
-static inline MakoArr_arr_int mako_arr_arr_int_clone(MakoArr_arr_int a) {
-    MakoArr_arr_int out = mako_arr_arr_int_make((int64_t)a.len, (int64_t)a.len);
-    for (size_t i = 0; i < a.len; i++) out.data[i] = mako_int_array_clone(a.data[i]);
-    return out;
-}
-/* Free-on-reassign: drop unshared inners + old outer only. Shared headers after
- * append/grow must not be deep-freed (would UAF the new array). */
-static inline void mako_arr_arr_int_release_replaced(MakoArr_arr_int old, MakoArr_arr_int neu) {
-    if (!(old.cap > 0 && old.data)) return;
-    for (size_t i = 0; i < old.len; i++) {
-        int shared = 0;
-        if (neu.data) {
-            for (size_t j = 0; j < neu.len; j++) {
-                if (old.data[i].data && old.data[i].data == neu.data[j].data) {
-                    shared = 1;
-                    break;
-                }
-            }
-        }
-        if (!shared) mako_int_array_free(old.data[i]);
-    }
-    if (old.data != neu.data && old.cap > 0) free(old.data);
-}
-static inline MakoArr_arr_int mako_arr_arr_int_slice_expr(MakoArr_arr_int s, int64_t low, int64_t high, int64_t max, int has_max) {
-    int64_t len = (int64_t)s.len;
-    if (low < 0) low = 0;
-    if (high < 0) high = 0;
-    if (low > len) low = len;
-    if (high > len) high = len;
-    if (high < low) high = low;
-    (void)max;
-    (void)has_max;
-    MakoArr_arr_int out;
-    out.data = s.data + (size_t)low;
-    out.len = (size_t)(high - low);
-    out.cap = 0; /* view */
-    return out;
-}
-static inline int64_t mako_arr_arr_int_copy(MakoArr_arr_int dst, MakoArr_arr_int src) {
-    size_t n = dst.len < src.len ? dst.len : src.len;
-    if (n) memmove(dst.data, src.data, n * sizeof(MakoIntArray));
-    return (int64_t)n;
+
+/* ---- Nested slices ([][]T) ------------------------------------------
+ * One macro generates every nested helper for the built-in slice kinds.
+ * The outer buffer is RC-tracked end to end (make/append/clone/release/free)
+ * so let-bind appends (`let g = append(s, v)`) that keep the source alive
+ * retain/release it instead of double-freeing or UAF-ing.
+ *
+ * Args:
+ *   tag       — helper tag (`arr_int`, `arr_string`, …)
+ *   mt        — outer C type (MakoArr_arr_int, …)
+ *   elem_c    — element C type (MakoIntArray, …)
+ *   elem_free — deep free of an owned element (e.g. mako_int_array_free)
+ *   elem_clone — shallow clone the element is moved/shared with (retains RC).
+ *
+ * View convention: `slice_expr` returns cap==0, never frees.
+ */
+#define MAKO_NESTED_ARRAY(tag, mt, elem_c, elem_free, elem_clone)                \
+typedef struct {                                                                 \
+    elem_c *data;                                                              \
+    size_t len;                                                                 \
+    size_t cap;                                                                  \
+} mt;                                                                          \
+static inline mt mako_arr_##tag##_make(int64_t len, int64_t cap) {              \
+    if (len < 0) len = 0;                                                       \
+    if (cap < len) cap = len;                                                   \
+    mt a;                                                                       \
+    a.data = (elem_c *)mako_rc_calloc((size_t)(cap ? cap : 1) * sizeof(elem_c));\
+    a.len = (size_t)len;                                                        \
+    a.cap = (size_t)(cap ? cap : 1);                                            \
+    return a;                                                                   \
+}                                                                             \
+static inline int64_t mako_arr_##tag##_len(mt a) { return (int64_t)a.len; }   \
+static inline int64_t mako_arr_##tag##_cap(mt a) { return (int64_t)a.cap; }   \
+static inline elem_c mako_arr_##tag##_get(mt a, int64_t i) {                   \
+    if (i < 0 || (size_t)i >= a.len) mako_abort("nested slice index out of bounds"); \
+    return a.data[i];                                                            \
+}                                                                             \
+static inline void mako_arr_##tag##_set(mt a, int64_t i, elem_c v) {            \
+    if (i < 0 || (size_t)i >= a.len) mako_abort("nested slice index out of bounds"); \
+    elem_c old = a.data[i];                                                       \
+    a.data[i] = v;                                                                \
+    if (old.data != v.data) { elem_free(old); }                                  \
+    else if (old.cap > 0 && old.data && mako_rc_shared(old.data)) {              \
+        mako_rc_release(old.data);                                               \
+    }                                                                           \
+}                                                                             \
+static inline mt mako_arr_##tag##_append(mt s, elem_c v) {                       \
+    if (s.len + 1 > s.cap || mako_rc_shared(s.data)) {                           \
+        size_t ncap = s.cap;                                                    \
+        if (s.len + 1 > s.cap) ncap = s.cap ? s.cap * 2 : 1;                       \
+        if (ncap < s.len + 1) ncap = s.len + 1;                                   \
+        elem_c *nd = (elem_c *)mako_rc_alloc(ncap * sizeof(elem_c));             \
+        if (s.len) memcpy(nd, s.data, s.len * sizeof(elem_c));                   \
+        if (s.cap == 0 || mako_rc_shared(s.data)) {                              \
+            for (size_t i = 0; i < s.len; ++i) nd[i] = elem_clone(nd[i]);        \
+        }                                                                         \
+        s.data = nd; s.cap = ncap;                                                \
+    }                                                                            \
+    s.data[s.len++] = v; return s;                                               \
+}                                                                             \
+static inline mt mako_arr_##tag##_of(const elem_c *vals, size_t n) {           \
+    mt a = mako_arr_##tag##_make((int64_t)n, (int64_t)n);                        \
+    if (n) memcpy(a.data, vals, n * sizeof(elem_c));                            \
+    return a;                                                                   \
+}                                                                             \
+static inline void mako_arr_##tag##_free(mt a) {                                 \
+    if (!(a.cap > 0 && a.data)) return;                                          \
+    if (mako_rc_release_last(a.data)) {                                          \
+        for (size_t i = 0; i < a.len; i++) elem_free(a.data[i]);                 \
+        free((char *)a.data - MAKO_RC_HEADER);                                   \
+    }                                                                           \
+}                                                                             \
+static inline mt mako_arr_##tag##_clone(mt a) {                                   \
+    if (a.cap > 0 && a.data) mako_rc_retain(a.data);                          \
+    return a;                                                                   \
+}                                                                             \
+static inline void mako_arr_##tag##_release_replaced(mt old, mt neu) {         \
+    if (!(old.cap > 0 && old.data)) return;                                      \
+    for (size_t i = 0; i < old.len; i++) {                                      \
+        int shared = 0;                                                          \
+        if (neu.data) {                                                           \
+            for (size_t j = 0; j < neu.len; j++) {                               \
+                if (old.data[i].data && old.data[i].data == neu.data[j].data) {    \
+                    shared = 1;                                                   \
+                    break;                                                        \
+                }                                                                \
+            }                                                                   \
+        }                                                                         \
+        if (!shared) elem_free(old.data[i]);                                     \
+    }                                                                          \
+    if (old.data != neu.data && old.cap > 0) mako_rc_release(old.data);           \
+}                                                                             \
+static inline mt mako_arr_##tag##_slice_expr(mt s, int64_t low, int64_t high, int64_t max, int has_max) { \
+    int64_t len = (int64_t)s.len;                                              \
+    if (low < 0) low = 0;                                                       \
+    if (high < 0) high = 0;                                                      \
+    if (low > len) low = len;                                                    \
+    if (high > len) high = len;                                                  \
+    if (high < low) high = low;                                                   \
+    (void)max; (void)has_max;                                                    \
+    mt out;                                                                      \
+    out.data = s.data + (size_t)low;                                           \
+    out.len = (size_t)(high - low);                                             \
+    out.cap = 0;                                                                  \
+    return out;                                                                   \
+}                                                                             \
+static inline int64_t mako_arr_##tag##_copy(mt dst, mt src) {                    \
+    size_t n = dst.len < src.len ? dst.len : src.len;                            \
+    if (n) memmove(dst.data, src.data, n * sizeof(elem_c));                      \
+    return (int64_t)n;                                                            \
 }
 
-/* [](MakoStrArray) — nested slice */
-typedef struct {
-    MakoStrArray *data;
-    size_t len;
-    size_t cap;
-} MakoArr_arr_string;
-static inline MakoArr_arr_string mako_arr_arr_string_make(int64_t len, int64_t cap) {
-    if (len < 0) len = 0;
-    if (cap < len) cap = len;
-    MakoArr_arr_string a;
-    a.data = (MakoStrArray *)calloc((size_t)(cap ? cap : 1), sizeof(MakoStrArray));
-    a.len = (size_t)len;
-    a.cap = (size_t)(cap ? cap : 1);
-    return a;
-}
-static inline int64_t mako_arr_arr_string_len(MakoArr_arr_string a) { return (int64_t)a.len; }
-static inline int64_t mako_arr_arr_string_cap(MakoArr_arr_string a) { return (int64_t)a.cap; }
-static inline MakoStrArray mako_arr_arr_string_get(MakoArr_arr_string a, int64_t i) {
-    if (i < 0 || (size_t)i >= a.len) mako_abort("nested slice index out of bounds");
-    return a.data[i];
-}
-static inline void mako_arr_arr_string_set(MakoArr_arr_string a, int64_t i, MakoStrArray v) {
-    if (i < 0 || (size_t)i >= a.len) mako_abort("nested slice index out of bounds");
-    MakoStrArray old = a.data[i];
-    a.data[i] = v;
-    if (old.data != v.data) mako_str_array_free(old);
-    else if (old.cap > 0 && old.data && mako_rc_shared(old.data)) mako_rc_release(old.data);
-}
-static inline MakoArr_arr_string mako_arr_arr_string_append(MakoArr_arr_string s, MakoStrArray v) {
-    if (s.len + 1 > s.cap) {
-        size_t ncap = s.cap ? s.cap * 2 : 1;
-        if (ncap < s.len + 1) ncap = s.len + 1;
-        MakoStrArray *nd = (MakoStrArray *)malloc(ncap * sizeof(MakoStrArray));
-        if (!nd) mako_abort("append: out of memory");
-        if (s.len) memcpy(nd, s.data, s.len * sizeof(MakoStrArray));
-        s.data = nd;
-        s.cap = ncap;
-    }
-    s.data[s.len++] = v;
-    return s;
-}
-static inline MakoArr_arr_string mako_arr_arr_string_of(const MakoStrArray *vals, size_t n) {
-    MakoArr_arr_string a = mako_arr_arr_string_make((int64_t)n, (int64_t)n);
-    if (n) memcpy(a.data, vals, n * sizeof(MakoStrArray));
-    return a;
-}
-/* Free owning nested [][]string. */
-static inline void mako_arr_arr_string_free(MakoArr_arr_string a) {
-    if (!(a.cap > 0 && a.data)) return;
-    for (size_t i = 0; i < a.len; i++) mako_str_array_free(a.data[i]);
-    free(a.data);
-}
-static inline MakoArr_arr_string mako_arr_arr_string_clone(MakoArr_arr_string a) {
-    MakoArr_arr_string out = mako_arr_arr_string_make((int64_t)a.len, (int64_t)a.len);
-    for (size_t i = 0; i < a.len; i++) out.data[i] = mako_str_array_clone(a.data[i]);
-    return out;
-}
-static inline void mako_arr_arr_string_release_replaced(MakoArr_arr_string old, MakoArr_arr_string neu) {
-    if (!(old.cap > 0 && old.data)) return;
-    for (size_t i = 0; i < old.len; i++) {
-        int shared = 0;
-        if (neu.data) {
-            for (size_t j = 0; j < neu.len; j++) {
-                if (old.data[i].data && old.data[i].data == neu.data[j].data) {
-                    shared = 1;
-                    break;
-                }
-            }
-        }
-        if (!shared) mako_str_array_free(old.data[i]);
-    }
-    if (old.data != neu.data && old.cap > 0) free(old.data);
-}
-static inline MakoArr_arr_string mako_arr_arr_string_slice_expr(MakoArr_arr_string s, int64_t low, int64_t high, int64_t max, int has_max) {
-    int64_t len = (int64_t)s.len;
-    if (low < 0) low = 0;
-    if (high < 0) high = 0;
-    if (low > len) low = len;
-    if (high > len) high = len;
-    if (high < low) high = low;
-    (void)max; (void)has_max;
-    MakoArr_arr_string out;
-    out.data = s.data + (size_t)low;
-    out.len = (size_t)(high - low);
-    out.cap = 0;
-    return out;
-}
-static inline int64_t mako_arr_arr_string_copy(MakoArr_arr_string dst, MakoArr_arr_string src) {
-    size_t n = dst.len < src.len ? dst.len : src.len;
-    if (n) memmove(dst.data, src.data, n * sizeof(MakoStrArray));
-    return (int64_t)n;
-}
+MAKO_NESTED_ARRAY(arr_int, MakoArr_arr_int, MakoIntArray, mako_int_array_free, mako_int_array_clone)
 
-/* [](MakoFloatArray) — nested slice */
-typedef struct {
-    MakoFloatArray *data;
-    size_t len;
-    size_t cap;
-} MakoArr_arr_float;
-static inline MakoArr_arr_float mako_arr_arr_float_make(int64_t len, int64_t cap) {
-    if (len < 0) len = 0;
-    if (cap < len) cap = len;
-    MakoArr_arr_float a;
-    a.data = (MakoFloatArray *)calloc((size_t)(cap ? cap : 1), sizeof(MakoFloatArray));
-    a.len = (size_t)len;
-    a.cap = (size_t)(cap ? cap : 1);
-    return a;
-}
-static inline int64_t mako_arr_arr_float_len(MakoArr_arr_float a) { return (int64_t)a.len; }
-static inline int64_t mako_arr_arr_float_cap(MakoArr_arr_float a) { return (int64_t)a.cap; }
-static inline MakoFloatArray mako_arr_arr_float_get(MakoArr_arr_float a, int64_t i) {
-    if (i < 0 || (size_t)i >= a.len) mako_abort("nested slice index out of bounds");
-    return a.data[i];
-}
-static inline void mako_arr_arr_float_set(MakoArr_arr_float a, int64_t i, MakoFloatArray v) {
-    if (i < 0 || (size_t)i >= a.len) mako_abort("nested slice index out of bounds");
-    MakoFloatArray old = a.data[i];
-    a.data[i] = v;
-    if (old.data != v.data) mako_float_array_free(old);
-    else if (old.cap > 0 && old.data && mako_rc_shared(old.data)) mako_rc_release(old.data);
-}
-static inline MakoArr_arr_float mako_arr_arr_float_append(MakoArr_arr_float s, MakoFloatArray v) {
-    if (s.len + 1 > s.cap) {
-        size_t ncap = s.cap ? s.cap * 2 : 1;
-        if (ncap < s.len + 1) ncap = s.len + 1;
-        MakoFloatArray *nd = (MakoFloatArray *)malloc(ncap * sizeof(MakoFloatArray));
-        if (!nd) mako_abort("append: out of memory");
-        if (s.len) memcpy(nd, s.data, s.len * sizeof(MakoFloatArray));
-        s.data = nd;
-        s.cap = ncap;
-    }
-    s.data[s.len++] = v;
-    return s;
-}
-static inline MakoArr_arr_float mako_arr_arr_float_of(const MakoFloatArray *vals, size_t n) {
-    MakoArr_arr_float a = mako_arr_arr_float_make((int64_t)n, (int64_t)n);
-    if (n) memcpy(a.data, vals, n * sizeof(MakoFloatArray));
-    return a;
-}
-/* Free owning nested [][]float. */
-static inline void mako_arr_arr_float_free(MakoArr_arr_float a) {
-    if (!(a.cap > 0 && a.data)) return;
-    for (size_t i = 0; i < a.len; i++) mako_float_array_free(a.data[i]);
-    free(a.data);
-}
-static inline MakoArr_arr_float mako_arr_arr_float_clone(MakoArr_arr_float a) {
-    MakoArr_arr_float out = mako_arr_arr_float_make((int64_t)a.len, (int64_t)a.len);
-    for (size_t i = 0; i < a.len; i++) out.data[i] = mako_float_array_clone(a.data[i]);
-    return out;
-}
-static inline void mako_arr_arr_float_release_replaced(MakoArr_arr_float old, MakoArr_arr_float neu) {
-    if (!(old.cap > 0 && old.data)) return;
-    for (size_t i = 0; i < old.len; i++) {
-        int shared = 0;
-        if (neu.data) {
-            for (size_t j = 0; j < neu.len; j++) {
-                if (old.data[i].data && old.data[i].data == neu.data[j].data) {
-                    shared = 1;
-                    break;
-                }
-            }
-        }
-        if (!shared) mako_float_array_free(old.data[i]);
-    }
-    if (old.data != neu.data && old.cap > 0) free(old.data);
-}
-static inline MakoArr_arr_float mako_arr_arr_float_slice_expr(MakoArr_arr_float s, int64_t low, int64_t high, int64_t max, int has_max) {
-    int64_t len = (int64_t)s.len;
-    if (low < 0) low = 0;
-    if (high < 0) high = 0;
-    if (low > len) low = len;
-    if (high > len) high = len;
-    if (high < low) high = low;
-    (void)max; (void)has_max;
-    MakoArr_arr_float out;
-    out.data = s.data + (size_t)low;
-    out.len = (size_t)(high - low);
-    out.cap = 0;
-    return out;
-}
-static inline int64_t mako_arr_arr_float_copy(MakoArr_arr_float dst, MakoArr_arr_float src) {
-    size_t n = dst.len < src.len ? dst.len : src.len;
-    if (n) memmove(dst.data, src.data, n * sizeof(MakoFloatArray));
-    return (int64_t)n;
-}
+MAKO_NESTED_ARRAY(arr_string, MakoArr_arr_string, MakoStrArray, mako_str_array_free, mako_str_array_clone)
 
-/* [](MakoBoolArray) — nested slice */
-typedef struct {
-    MakoBoolArray *data;
-    size_t len;
-    size_t cap;
-} MakoArr_arr_bool;
-static inline MakoArr_arr_bool mako_arr_arr_bool_make(int64_t len, int64_t cap) {
-    if (len < 0) len = 0;
-    if (cap < len) cap = len;
-    MakoArr_arr_bool a;
-    a.data = (MakoBoolArray *)calloc((size_t)(cap ? cap : 1), sizeof(MakoBoolArray));
-    a.len = (size_t)len;
-    a.cap = (size_t)(cap ? cap : 1);
-    return a;
-}
-static inline int64_t mako_arr_arr_bool_len(MakoArr_arr_bool a) { return (int64_t)a.len; }
-static inline int64_t mako_arr_arr_bool_cap(MakoArr_arr_bool a) { return (int64_t)a.cap; }
-static inline MakoBoolArray mako_arr_arr_bool_get(MakoArr_arr_bool a, int64_t i) {
-    if (i < 0 || (size_t)i >= a.len) mako_abort("nested slice index out of bounds");
-    return a.data[i];
-}
-static inline void mako_arr_arr_bool_set(MakoArr_arr_bool a, int64_t i, MakoBoolArray v) {
-    if (i < 0 || (size_t)i >= a.len) mako_abort("nested slice index out of bounds");
-    MakoBoolArray old = a.data[i];
-    a.data[i] = v;
-    if (old.data != v.data) mako_bool_array_free(old);
-    else if (old.cap > 0 && old.data && mako_rc_shared(old.data)) mako_rc_release(old.data);
-}
-static inline MakoArr_arr_bool mako_arr_arr_bool_append(MakoArr_arr_bool s, MakoBoolArray v) {
-    if (s.len + 1 > s.cap) {
-        size_t ncap = s.cap ? s.cap * 2 : 1;
-        if (ncap < s.len + 1) ncap = s.len + 1;
-        MakoBoolArray *nd = (MakoBoolArray *)malloc(ncap * sizeof(MakoBoolArray));
-        if (!nd) mako_abort("append: out of memory");
-        if (s.len) memcpy(nd, s.data, s.len * sizeof(MakoBoolArray));
-        s.data = nd;
-        s.cap = ncap;
-    }
-    s.data[s.len++] = v;
-    return s;
-}
-static inline MakoArr_arr_bool mako_arr_arr_bool_of(const MakoBoolArray *vals, size_t n) {
-    MakoArr_arr_bool a = mako_arr_arr_bool_make((int64_t)n, (int64_t)n);
-    if (n) memcpy(a.data, vals, n * sizeof(MakoBoolArray));
-    return a;
-}
-/* Free owning nested [][]bool. */
-static inline void mako_arr_arr_bool_free(MakoArr_arr_bool a) {
-    if (!(a.cap > 0 && a.data)) return;
-    for (size_t i = 0; i < a.len; i++) mako_bool_array_free(a.data[i]);
-    free(a.data);
-}
-static inline MakoArr_arr_bool mako_arr_arr_bool_clone(MakoArr_arr_bool a) {
-    MakoArr_arr_bool out = mako_arr_arr_bool_make((int64_t)a.len, (int64_t)a.len);
-    for (size_t i = 0; i < a.len; i++) out.data[i] = mako_bool_array_clone(a.data[i]);
-    return out;
-}
-static inline void mako_arr_arr_bool_release_replaced(MakoArr_arr_bool old, MakoArr_arr_bool neu) {
-    if (!(old.cap > 0 && old.data)) return;
-    for (size_t i = 0; i < old.len; i++) {
-        int shared = 0;
-        if (neu.data) {
-            for (size_t j = 0; j < neu.len; j++) {
-                if (old.data[i].data && old.data[i].data == neu.data[j].data) {
-                    shared = 1;
-                    break;
-                }
-            }
-        }
-        if (!shared) mako_bool_array_free(old.data[i]);
-    }
-    if (old.data != neu.data && old.cap > 0) free(old.data);
-}
-static inline MakoArr_arr_bool mako_arr_arr_bool_slice_expr(MakoArr_arr_bool s, int64_t low, int64_t high, int64_t max, int has_max) {
-    int64_t len = (int64_t)s.len;
-    if (low < 0) low = 0;
-    if (high < 0) high = 0;
-    if (low > len) low = len;
-    if (high > len) high = len;
-    if (high < low) high = low;
-    (void)max; (void)has_max;
-    MakoArr_arr_bool out;
-    out.data = s.data + (size_t)low;
-    out.len = (size_t)(high - low);
-    out.cap = 0;
-    return out;
-}
-static inline int64_t mako_arr_arr_bool_copy(MakoArr_arr_bool dst, MakoArr_arr_bool src) {
-    size_t n = dst.len < src.len ? dst.len : src.len;
-    if (n) memmove(dst.data, src.data, n * sizeof(MakoBoolArray));
-    return (int64_t)n;
-}
+MAKO_NESTED_ARRAY(arr_float, MakoArr_arr_float, MakoFloatArray, mako_float_array_free, mako_float_array_clone)
 
-/* [](MakoByteArray) — nested slice */
-typedef struct {
-    MakoByteArray *data;
-    size_t len;
-    size_t cap;
-} MakoArr_arr_byte;
-static inline MakoArr_arr_byte mako_arr_arr_byte_make(int64_t len, int64_t cap) {
-    if (len < 0) len = 0;
-    if (cap < len) cap = len;
-    MakoArr_arr_byte a;
-    a.data = (MakoByteArray *)calloc((size_t)(cap ? cap : 1), sizeof(MakoByteArray));
-    a.len = (size_t)len;
-    a.cap = (size_t)(cap ? cap : 1);
-    return a;
-}
-static inline int64_t mako_arr_arr_byte_len(MakoArr_arr_byte a) { return (int64_t)a.len; }
-static inline int64_t mako_arr_arr_byte_cap(MakoArr_arr_byte a) { return (int64_t)a.cap; }
-static inline MakoByteArray mako_arr_arr_byte_get(MakoArr_arr_byte a, int64_t i) {
-    if (i < 0 || (size_t)i >= a.len) mako_abort("nested slice index out of bounds");
-    return a.data[i];
-}
-static inline void mako_arr_arr_byte_set(MakoArr_arr_byte a, int64_t i, MakoByteArray v) {
-    if (i < 0 || (size_t)i >= a.len) mako_abort("nested slice index out of bounds");
-    MakoByteArray old = a.data[i];
-    a.data[i] = v;
-    if (old.data != v.data) mako_byte_array_free(old);
-}
-static inline MakoArr_arr_byte mako_arr_arr_byte_append(MakoArr_arr_byte s, MakoByteArray v) {
-    if (s.len + 1 > s.cap) {
-        size_t ncap = s.cap ? s.cap * 2 : 1;
-        if (ncap < s.len + 1) ncap = s.len + 1;
-        MakoByteArray *nd = (MakoByteArray *)realloc(s.data, ncap * sizeof(MakoByteArray));
-        if (!nd) mako_abort("append: out of memory");
-        s.data = nd; s.cap = ncap;
-    }
-    s.data[s.len++] = v;
-    return s;
-}
-static inline MakoArr_arr_byte mako_arr_arr_byte_of(const MakoByteArray *vals, size_t n) {
-    MakoArr_arr_byte a = mako_arr_arr_byte_make((int64_t)n, (int64_t)n);
-    if (n) memcpy(a.data, vals, n * sizeof(MakoByteArray));
-    return a;
-}
-static inline MakoArr_arr_byte mako_arr_arr_byte_slice_expr(MakoArr_arr_byte s, int64_t low, int64_t high, int64_t max, int has_max) {
-    int64_t len = (int64_t)s.len;
-    int64_t cap = (int64_t)s.cap;
-    if (low < 0) low = 0;
-    if (high < 0) high = 0;
-    if (low > len) low = len;
-    if (high > len) high = len;
-    if (high < low) high = low;
-    MakoArr_arr_byte out;
-    out.data = s.data + (size_t)low;
-    out.len = (size_t)(high - low);
-    if (has_max) {
-        if (max < high) max = high;
-        if (max > cap) max = cap;
-        if (max < low) max = low;
-        out.cap = (size_t)(max - low);
-    } else {
-        out.cap = (size_t)(cap - low);
-    }
-    return out;
-}
-static inline int64_t mako_arr_arr_byte_copy(MakoArr_arr_byte dst, MakoArr_arr_byte src) {
-    size_t n = dst.len < src.len ? dst.len : src.len;
-    if (n) memmove(dst.data, src.data, n * sizeof(MakoByteArray));
-    return (int64_t)n;
-}
+MAKO_NESTED_ARRAY(arr_bool, MakoArr_arr_bool, MakoBoolArray, mako_bool_array_free, mako_bool_array_clone)
+
+MAKO_NESTED_ARRAY(arr_byte, MakoArr_arr_byte, MakoByteArray, mako_byte_array_free, mako_byte_array_clone)
 
 
 static inline int64_t mako_to_int8(int64_t v) {

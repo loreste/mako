@@ -1986,6 +1986,47 @@ fn llvm_emit_struct_clone<'ctx>(
                     .basic()
                     .ok_or_else(|| LlvmError::new("struct slice clone returned void"))?
             }
+            Type::PtrSlice(native_ir::MapValKind::Struct(sid)) => {
+                // Struct-element slabs ([]Option[T], []Result[..]) must be
+                // deep-cloned element-by-element, not slab-copied.
+                let ptr_ty = context.ptr_type(Default::default());
+                let i64_ty = context.i64_type();
+                let (nf, sm, nm, nfp, nsp) = llvm_struct_key_meta(layouts, *sid);
+                let clone = external_function(
+                    module,
+                    "mako_native_ptr_slice_clone_typed",
+                    ptr_ty.fn_type(
+                        &[
+                            ptr_ty.into(),
+                            i64_ty.into(),
+                            i64_ty.into(),
+                            i64_ty.into(),
+                            i64_ty.into(),
+                            i64_ty.into(),
+                            i64_ty.into(),
+                        ],
+                        false,
+                    ),
+                );
+                builder
+                    .build_call(
+                        clone,
+                        &[
+                            loaded.into(),
+                            i64_ty.const_int(2, false).into(),
+                            i64_ty.const_int(nf as u64, false).into(),
+                            i64_ty.const_int(sm as u64, false).into(),
+                            i64_ty.const_int(nm as u64, false).into(),
+                            i64_ty.const_int(nfp as u64, false).into(),
+                            i64_ty.const_int(nsp as u64, false).into(),
+                        ],
+                        "clone.ptr_slice_struct",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| LlvmError::new("ptr slice struct clone returned void"))?
+            }
             Type::PtrSlice(vk)
                 if matches!(vk, native_ir::MapValKind::OwnedOpaque(_))
                     || vk.channel_ownership_kind() != 0 =>
@@ -2338,12 +2379,48 @@ fn llvm_emit_struct_drop<'ctx>(
                     )
                     .map_err(builder_error)?;
             }
-            Type::PtrSlice(vk)
-                if matches!(
-                    vk,
-                    native_ir::MapValKind::Struct(_) | native_ir::MapValKind::NestedStruct(_)
-                ) =>
-            {
+            Type::PtrSlice(native_ir::MapValKind::Struct(sid)) => {
+                // Struct-element slabs need the typed element drop (frees
+                // nested payloads and the blocks), not plain free().
+                let loaded = builder
+                    .build_load(llvm_type(context, *field_ty), gep, "drop.ptr_slice_struct")
+                    .map_err(builder_error)?;
+                let ptr_ty = context.ptr_type(Default::default());
+                let i64_ty = context.i64_type();
+                let (nf, sm, nm, nfp, nsp) = llvm_struct_key_meta(layouts, *sid);
+                let drop = external_function(
+                    module,
+                    "mako_native_ptr_slice_drop_typed",
+                    context.void_type().fn_type(
+                        &[
+                            ptr_ty.into(),
+                            i64_ty.into(),
+                            i64_ty.into(),
+                            i64_ty.into(),
+                            i64_ty.into(),
+                            i64_ty.into(),
+                            i64_ty.into(),
+                        ],
+                        false,
+                    ),
+                );
+                builder
+                    .build_call(
+                        drop,
+                        &[
+                            loaded.into(),
+                            i64_ty.const_int(2, false).into(),
+                            i64_ty.const_int(nf as u64, false).into(),
+                            i64_ty.const_int(sm as u64, false).into(),
+                            i64_ty.const_int(nm as u64, false).into(),
+                            i64_ty.const_int(nfp as u64, false).into(),
+                            i64_ty.const_int(nsp as u64, false).into(),
+                        ],
+                        "drop.ptr_slice_struct.call",
+                    )
+                    .map_err(builder_error)?;
+            }
+            Type::PtrSlice(native_ir::MapValKind::NestedStruct(_)) => {
                 let loaded = builder
                     .build_load(llvm_type(context, *field_ty), gep, "drop.ptr_slice_struct")
                     .map_err(builder_error)?;
