@@ -1,6 +1,6 @@
 # Makori soundness and runtime program
 
-**Product tip:** 0.6.34 · **Last sync:** 2026-09-14
+**Product tip:** 0.7.3 · **Last sync:** 2026-12-09
 
 This is the program of record for memory soundness and structured concurrency.
 Each ID has a status, contract, and acceptance bar. Work stays **fast by
@@ -47,7 +47,7 @@ Related: [SECURITY.md](SECURITY.md) · [MEMORY_MODEL.md](MEMORY_MODEL.md) ·
 | | |
 |--|--|
 | **Contract** | Owning slices free at scope exit / reassign (when backing pointer changes). Views use `cap==0`. Arena slices grow into arena storage and are released only by the enclosing arena. Nested `[][]T` free outer + scalar inners at final drop; free-on-reassign uses `*_release_replaced` so shared inners after append/grow are not double-freed. |
-| **Code** | `mako_*_array_free`, `mako_arena_*_array_append`, `mako_arr_arr_*_free` / `*_release_replaced`; codegen `own_drop_scopes` + arena-aware append + reassign free; nested append uses malloc+copy (not realloc). |
+| **Code** | `mako_*_array_free`, `mako_arena_*_array_append`, `mako_arr_arr_*_free` / `*_release_replaced`; codegen `own_drop_scopes` + arena-aware append + reassign free; nested appends grow via COW (`mako_rc_shared` → copy + retain inner elements on detach); built-in `MAKO_NESTED_ARRAY` uses one macro over RC-tracked buffers. |
 | **Evidence** | `own_drop_slice_test`, `slice_return_own_test`, `nested_arr_drop_test`, ASan reassign/break/append probes. `slice_alias_test.mko` gates owned-field value copies, consuming append, and zero leaks. |
 | **Also** | Return transfers ownership + materialize-before-free; view escape/return type errors; stack POD lits (`cap==0`) heapify on escape. |
 | **Alias concurrency** | Slice Views are NLL borrows, with one live View per base; `mut` Views are exclusive and may mutate their range. Their base cannot mutate, reassign, move, drop, detach, or be borrowed again while live. Slices/Views remain non-Send; refcount uniqueness never grants mutation authority. Checked retain/release abort on overflow, underflow, or resurrection. |

@@ -202,6 +202,17 @@ See [LONG_RUNNING.md](LONG_RUNNING.md).
 
 ## Nested struct-array ownership
 
+Built-in `[][]T` (int/string/float/bool/byte) outer buffers follow the same
+RC-tracked contract as direct slices: `make`/`of` allocate via
+`mako_rc_calloc`, append COWs the outer buffer via `mako_rc_alloc` and retains
+inner elements on detach (`MAKO_NESTED_ARRAY` in `runtime/mako_rt.h` — one
+template instead of per-kind copies), `release_replaced` and `free` only
+release the outer when the inners still live elsewhere, and view creation
+returns `cap==0`. Struct/enum nested arrays (`[][]Point`, `[][]enum`) use the
+codegen-generated `mako_arr_{c_name}_*` helpers with the same COW semantics, so a
+`let grown = append(xs, [v])` that keeps `xs` alive no longer double-frees or
+reads a superseded buffer.
+
 Top-level arrays of structs clone by O(1) RC retain of the outer buffer, the
 same as `[]int` and nested struct arrays. A deep copy of every element's owned
 fields on clone is what OOM-killed FayDB pgwire on `COUNT(*)` of a 100K-row

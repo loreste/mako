@@ -1,10 +1,10 @@
 # Makori status (adversarial / verified)
 
-Last inventory: **2026-11-05** · product **mako 0.7.1** (tip; release tag **v0.7.1**) ·
+Last inventory: **2026-12-09** · product **mako 0.7.3** (tip; release tag **v0.7.3**) ·
 versioning: small patches — [VERSIONING.md](VERSIONING.md).
 
 Unique Mako surface · pack/pull · map/slice/bag monomorphs · package-per-directory ·
-const-fn depth (match/while/for/strings · `s[i]`) · **488** `examples/testing`
+const-fn depth (match/while/for/strings · `s[i]`) · **489** `examples/testing`
 `*_test.mko` files · **2026-11-05:** release claims gate passed · `cargo test` **450+ passed, 0 failed** (`232` bin unit tests) ·
 tooling, stdlib, memory-safety, and performance gates passed locally (all 7 `./scripts/bench-gate.sh` kernels beat Rust: `0.17x`–`0.76x`) ·
 CI ASan/UBSan; focused concurrency under TSan · CI honesty policy gates hard failures/quarantines · [The Makori Book](book/).
@@ -17,7 +17,7 @@ CI ASan/UBSan; focused concurrency under TSan · CI honesty policy gates hard fa
 
 | Scope | Approx. |
 |-------|---------|
-| **Product version** | **0.7.1** tip · release tag **v0.7.1** ([ROADMAP.md](ROADMAP.md), [VERSIONING.md](VERSIONING.md)) |
+| **Product version** | **0.7.3** tip · release tag **v0.7.3** ([ROADMAP.md](ROADMAP.md), [VERSIONING.md](VERSIONING.md)) |
 | **MVP / usable language** | Core compiler/runtime scope is exercised; this is not a production-readiness claim |
 | **STATUS north-star** | Tracked scope is explicit; optional depth below remains |
 | **Mako identity (preferred syntax)** | Checklist complete — [IDENTITY.md](IDENTITY.md); not a maturity score |
@@ -51,6 +51,9 @@ Program: [SOUNDNESS.md](SOUNDNESS.md) · model: [MEMORY_MODEL.md](MEMORY_MODEL.m
 | RT-001 / RT-005 / RT-006 | Done |
 | if let / iterator combinators / variadic / embed / cfg | Done — 0.6.33 |
 | iterator invalidation / channel trylock (TSan) / 8MB stack / raw array move tracking | Done — 0.6.34 |
+| Native + C nested `[][]T` let-bind append + RC outer buffers (`MAKO_NESTED_ARRAY`) | Done — 0.7.3 |
+| Native `[]Option`/`[]Result` let-bind append deep-clone + typed element drop | Done — 0.7.3 |
+| `maps_values` slice-element deep-clone (C + native) | Done — 0.7.3 |
 | RT-004 channel ownership (clone/take) | Done (core) |
 | Struct Own field free | Done |
 | Pkg lock build verification (PR #3) | Done |
