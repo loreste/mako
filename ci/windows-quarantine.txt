@@ -3,8 +3,10 @@
 # Every entry must be a fixture path normalized with forward slashes.
 # The Windows quarantine gate fails on any unlisted failure and also fails when
 # a listed fixture starts passing, so the list cannot quietly grow or go stale.
+#
+# Known-flaky fixtures belong in ci/windows-flaky-quarantine.txt (kept there
+# explicitly) instead of here; a fixture in this list that passes fails CI.
 
-examples/testing/diameter_mgr_test.mko
 examples/testing/domain_tracks_test.mko
 examples/testing/fs_storage_test.mko
 examples/testing/issue58_test.mko
@@ -12,7 +14,6 @@ examples/testing/mail_smtp_test.mko
 examples/testing/net_ipv6_he_test.mko
 examples/testing/net_lowlevel_test.mko
 examples/testing/observability_depth_test.mko
-examples/testing/profile_sample_test.mko
 examples/testing/proxy_edge_test.mko
 examples/testing/quic_hkdf_test.mko
 examples/testing/residual_seeds_test.mko
@@ -22,5 +23,4 @@ examples/testing/sql_query_str_multi_test.mko
 examples/testing/sql_str4_empty_bind_test.mko
 examples/testing/storage_depth_test.mko
 examples/testing/syscall_full_test.mko
-examples/testing/time_latency_test.mko
 examples/testing/tls_aead_test.mko
