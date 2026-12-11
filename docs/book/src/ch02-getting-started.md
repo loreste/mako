@@ -42,14 +42,14 @@ Verify the installation:
 
 ```bash
 mako version
-# mako version mako0.6.2 darwin/arm64
+# mako version mako0.7.3 darwin/arm64
 ```
 
 The `--version` flag produces the same output:
 
 ```bash
 mako --version
-# mako version mako0.6.2 darwin/arm64
+# mako version mako0.7.3 darwin/arm64
 ```
 
 For verbose output including the git commit (when available):
@@ -197,7 +197,7 @@ version, dependencies, and build configuration:
 ```toml
 [package]
 name = "myapp"
-version = "0.1.0"
+version = "0.7.3"
 
 [dependencies]
 # path dependencies

@@ -187,10 +187,19 @@ message inspection, site history, reports, alerts, and traffic metrics.
 - Stdlib coverage is uneven — some APIs are shape-only
 - No stable ABI promise
 - Package registry is public but has few packages; signing lacks key rotation and revocation
-- Windows: ~21 test fixtures fail (filesystem semantics, signals, crypto paths); HTTP engine incomplete
+- Windows: 17 fixtures fail in strict quarantine + 3 known-flaky fixtures (filesystem semantics, signals, crypto paths); HTTP engine incomplete
 - Package security model is not independently audited
 
 [STATUS.md](docs/STATUS.md) has the full honest list.
+
+## New in 0.7.3
+
+**Memory safety — nested and struct-payload slices (C + native backends):**
+
+- **Nested `[][]T` appends:** built-in nested slice kinds (`[][]int` / `[][]string` / `[][]float` / `[][]bool` / `[][]byte`) now share one `MAKO_NESTED_ARRAY` macro with RC-tracked outer buffers end-to-end (COW appends retain inner elements on detach). `let grown = append(xs, [v])` no longer double-frees or reads a superseded buffer.
+- **`[]Option[T]` / `[]Result[…]` let-bind appends (native backend):** struct-element pointer-slices now deep-clone through typed paths and drop through typed element drops — same contract as `[]struct`.
+- **`maps_values` (C + native):** slice elements are cloned into the returned slab instead of shared, so the returned `[][]T` is owned — no double-free when it and the map exit together.
+- All changes shipped with regression fixtures and full-suite coverage on both backends.
 
 ## New in 0.7.0
 
