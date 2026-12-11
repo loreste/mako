@@ -4480,6 +4480,23 @@ impl Codegen {
 
     /// Heapify a POD slice view on escape (return / store). Identity if `cap>0`.
     fn ensure_slice_owned(&mut self, c_ty: &str, val: String) -> String {
+        // Nested slices: the outer buffer is RC-tracked heap, but its elements
+        // may be stack views (cap == 0). Heapify those inner elements on escape.
+        let nested_own_fn = match c_ty {
+            "MakoArr_arr_int" => Some("mako_arr_arr_int_to_owned"),
+            "MakoArr_arr_string" => Some("mako_arr_arr_string_to_owned"),
+            "MakoArr_arr_float" => Some("mako_arr_arr_float_to_owned"),
+            "MakoArr_arr_bool" => Some("mako_arr_arr_bool_to_owned"),
+            "MakoArr_arr_byte" => Some("mako_arr_arr_byte_to_owned"),
+            _ => None,
+        };
+        if let Some(own_fn) = nested_own_fn {
+            let source = self.fresh("view");
+            self.emit_line(format_args!("{c_ty} {source} = {val};"));
+            let tmp = self.fresh("own");
+            self.emit_line(format_args!("{c_ty} {tmp} = {own_fn}({source});"));
+            return tmp;
+        }
         let own_fn = match c_ty {
             "MakoIntArray" => "mako_int_array_to_owned",
             "MakoByteArray" => "mako_byte_array_to_owned",

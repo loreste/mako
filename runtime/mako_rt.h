@@ -1291,6 +1291,12 @@ static inline MakoStrArray mako_str_array_of(const MakoString *vals, size_t n) {
     return a;
 }
 
+static inline MakoStrArray mako_str_array_to_owned(MakoStrArray a) {
+    if (a.cap > 0) return a;
+    if (a.len == 0) { MakoStrArray e = {0}; return e; }
+    return mako_str_array_of(a.data, a.len);
+}
+
 static inline MakoStrArray mako_str_array_make(int64_t len, int64_t cap) {
     if (len < 0) len = 0;
     if (cap < len) cap = len;
@@ -1855,7 +1861,7 @@ static inline MakoRawBoolArray mako_raw_bool_array_append(MakoRawBoolArray s, bo
  *
  * View convention: `slice_expr` returns cap==0, never frees.
  */
-#define MAKO_NESTED_ARRAY(tag, mt, elem_c, elem_free, elem_clone)                \
+#define MAKO_NESTED_ARRAY(tag, mt, elem_c, elem_free, elem_clone, elem_to_owned) \
 typedef struct {                                                                 \
     elem_c *data;                                                              \
     size_t len;                                                                 \
@@ -1949,17 +1955,27 @@ static inline int64_t mako_arr_##tag##_copy(mt dst, mt src) {                   
     size_t n = dst.len < src.len ? dst.len : src.len;                            \
     if (n) memmove(dst.data, src.data, n * sizeof(elem_c));                      \
     return (int64_t)n;                                                            \
+}                                                                                   \
+/* Escapes: freshly heapify any stack-view inner elements (cap == 0). The outer
+ * buffer itself is RC-tracked heap and never re-allocated here. */                 \
+static inline mt mako_arr_##tag##_to_owned(mt s) {                                 \
+    for (size_t i = 0; i < s.len; i++) {                                          \
+        if (s.data[i].cap == 0 && s.data[i].data != NULL) {                       \
+            s.data[i] = elem_to_owned(s.data[i]);                                 \
+        }                                                                          \
+    }                                                                              \
+    return s;                                                                    \
 }
 
-MAKO_NESTED_ARRAY(arr_int, MakoArr_arr_int, MakoIntArray, mako_int_array_free, mako_int_array_clone)
+MAKO_NESTED_ARRAY(arr_int, MakoArr_arr_int, MakoIntArray, mako_int_array_free, mako_int_array_clone, mako_int_array_to_owned)
 
-MAKO_NESTED_ARRAY(arr_string, MakoArr_arr_string, MakoStrArray, mako_str_array_free, mako_str_array_clone)
+MAKO_NESTED_ARRAY(arr_string, MakoArr_arr_string, MakoStrArray, mako_str_array_free, mako_str_array_clone, mako_str_array_to_owned)
 
-MAKO_NESTED_ARRAY(arr_float, MakoArr_arr_float, MakoFloatArray, mako_float_array_free, mako_float_array_clone)
+MAKO_NESTED_ARRAY(arr_float, MakoArr_arr_float, MakoFloatArray, mako_float_array_free, mako_float_array_clone, mako_float_array_to_owned)
 
-MAKO_NESTED_ARRAY(arr_bool, MakoArr_arr_bool, MakoBoolArray, mako_bool_array_free, mako_bool_array_clone)
+MAKO_NESTED_ARRAY(arr_bool, MakoArr_arr_bool, MakoBoolArray, mako_bool_array_free, mako_bool_array_clone, mako_bool_array_to_owned)
 
-MAKO_NESTED_ARRAY(arr_byte, MakoArr_arr_byte, MakoByteArray, mako_byte_array_free, mako_byte_array_clone)
+MAKO_NESTED_ARRAY(arr_byte, MakoArr_arr_byte, MakoByteArray, mako_byte_array_free, mako_byte_array_clone, mako_byte_array_to_owned)
 
 
 static inline int64_t mako_to_int8(int64_t v) {
