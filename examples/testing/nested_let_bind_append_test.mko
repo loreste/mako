@@ -49,3 +49,35 @@ fn test_maps_values_struct_key_clones_nested_slices() {
     assert(len(vs) == 1)
     assert(vs[0][1] == 8)
 }
+
+fn test_nested_int_view_append() {
+    let xs: [][]int = [[1, 2], [3, 4], [5, 6]]
+    let view = xs[1:]
+    let grown = append(view, [7, 8])
+    assert(len(view) == 2)
+    assert(len(grown) == 3)
+    assert(grown[0][0] == 3)
+    assert(grown[2][1] == 8)
+    assert(len(xs) == 3)
+    assert(xs[1][1] == 4)
+}
+
+fn test_nested_struct_view_append() {
+    let xs: [][]Point = [[Point { x: 1, y: 2 }], [Point { x: 3, y: 4 }]]
+    let grown = append(xs, [Point { x: 5, y: 6 }])
+    assert(len(grown) == 3)
+    assert(grown[0][0].x == 1)
+    assert(len(xs) == 2)
+}
+
+fn test_nested_let_bind_append_leak_loop() {
+    // Per-call leaks in the let-bind append path are invisible to the
+    // run-once fixtures above; loop many rounds and require flat growth.
+    let mut total = 0
+    for i in 250 {
+        let xs: [][]int = [[i, i + 1], [i + 2, i + 3]]
+        let grown = append(xs, [i + 4])
+        total = total + len(grown)
+    }
+    assert(total == 750)
+}
