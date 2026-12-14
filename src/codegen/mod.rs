@@ -6319,6 +6319,34 @@ impl Codegen {
         ("MakoByteArray".into(), tmp)
     }
 
+    /// Nested [][]byte literal: each element is a byte array view, built as an
+    /// outer of() over the inner views. The outer is RC-tracked; inner stack
+    /// views are heapified on escape by the return path (ensure_slice_owned).
+    fn emit_nested_byte_array_lit(&mut self, elems: &[Expr]) -> (String, String) {
+        let tmp = self.fresh("nbyte");
+        let lit = self.fresh("nlit");
+        let vals: Vec<String> = elems
+            .iter()
+            .map(|e| {
+                let Expr::Array(inner) = e else {
+                    // Not an inner literal array: fall back to a plain byte
+                    // array literal for this element.
+                    let (_, v) = self.emit_expr(e);
+                    return v;
+                };
+                let (ty, v) = self.emit_byte_array_lit(inner);
+                let _ = ty;
+                v
+            })
+            .collect();
+        self.line(&format!("MakoByteArray {lit}[] = {{ {} }};", vals.join(", ")));
+        self.line(&format!(
+            "MakoArr_arr_byte {tmp} = mako_arr_arr_byte_of((const MakoByteArray *){lit}, {});",
+            elems.len()
+        ));
+        ("MakoArr_arr_byte".into(), tmp)
+    }
+
     fn emit_str_array_lit(&mut self, elems: &[Expr]) -> (String, String) {
         let tmp = self.fresh("sarr");
         let vals: Vec<String> = elems.iter().map(|e| self.emit_str_arg(e)).collect();
@@ -17979,7 +18007,20 @@ impl Codegen {
                     }
                 } else if as_nested {
                     // Nested [][]T — Expr::Array path builds outer of() from element arrays.
-                    self.emit_expr(init)
+                    if let Some(TypeExpr::Array(inner)) = ann {
+                        if matches!(inner.as_ref(), TypeExpr::Array(inner2) if matches!(inner2.as_ref(), TypeExpr::Named(n) if n == "byte"))
+                        {
+                            if let Expr::Array(elems) = init {
+                                self.emit_nested_byte_array_lit(elems)
+                            } else {
+                                self.emit_expr(init)
+                            }
+                        } else {
+                            self.emit_expr(init)
+                        }
+                    } else {
+                        self.emit_expr(init)
+                    }
                 } else if let Some(sn) = as_struct_arr {
                     if let Expr::Array(elems) = init {
                         self.emit_struct_array_lit(&sn, elems)
@@ -40068,6 +40109,15 @@ impl Codegen {
                             let (vty, mut v) = if sty == "MakoStrArray" || sty == "MakoRawStrArray"
                             {
                                 ("MakoString".into(), self.emit_str_arg(&args[1]))
+                            } else if sty == "MakoArr_arr_byte" {
+                                // Nested [][]byte: inner literal must lower as a
+                                // byte array, not as an int array.
+                                if let Expr::Array(elems) = &args[1] {
+                                    self.emit_byte_array_lit(elems)
+                                } else {
+                                    let (vty, v) = self.emit_expr(&args[1]);
+                                    Self::coerce_user_struct_value(&vty, v)
+                                }
                             } else {
                                 let (vty, v) = self.emit_expr(&args[1]);
                                 Self::coerce_user_struct_value(&vty, v)

@@ -10745,7 +10745,15 @@ impl<'a> FunctionLowerer<'a> {
                         Type::PtrSlice(vk) => vk.to_type(),
                         _ => Type::I64,
                     };
-                    let (v, vt, o) = self.lower_expr_for_expected(&args[1], expected_elem)?;
+                    let (v, vt, o) = if t == Type::PtrSlice(MapValKind::ByteSlice) {
+                        // Nested [][]byte: lower the literal arg as a byte array.
+                        let Expr::Array(ref inner) = args[1] else {
+                            return Err(IrError::new("native IR: [][]byte append expects a byte-array literal"));
+                        };
+                        self.lower_byte_array_literal(inner)?
+                    } else {
+                        self.lower_expr_for_expected(&args[1], expected_elem)?
+                    };
                     let ptr_elem_ok = match t {
                         Type::PtrSlice(vk) => {
                             vk.to_type() == vt
@@ -16554,6 +16562,37 @@ impl<'a> FunctionLowerer<'a> {
         items: &[Expr],
         slice_ty: Type,
     ) -> Result<(Value, Type, bool), IrError> {
+        // Nested [][]byte: inner literals are byte arrays, not int slices.
+        if slice_ty == Type::PtrSlice(MapValKind::ByteSlice) {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let Expr::Array(inner) = item else {
+                    return Err(IrError::new(
+                        "native IR: [][]byte literal inner elements must be arrays",
+                    ));
+                };
+                let (v, _ty, _owned) = self.lower_byte_array_literal(inner)?;
+                values.push(v);
+            }
+            let out = self.value();
+            let n = self.const_int(values.len() as i64, Type::I64);
+            self.emit(Inst::Call {
+                out: Some(out),
+                function: "mako_native_ptr_slice_make".into(),
+                args: vec![n, n],
+                ret: Some(slice_ty),
+            });
+            for (i, v) in values.into_iter().enumerate() {
+                let idx = self.const_int(i as i64, Type::I64);
+                self.emit(Inst::Call {
+                    out: None,
+                    function: "mako_native_ptr_slice_set".into(),
+                    args: vec![out, idx, v],
+                    ret: None,
+                });
+            }
+            return Ok((out, slice_ty, true));
+        }
         let expected_elem = match slice_ty {
             Type::IntSlice | Type::ByteSlice => Type::I64,
             Type::FloatSlice => Type::F64,

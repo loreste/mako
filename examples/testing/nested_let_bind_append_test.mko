@@ -118,3 +118,25 @@ fn test_nested_string_escape() {
     assert(grown[0][1] == "b")
     assert(grown[1][0] == "c")
 }
+
+// [][]byte escape/append — the byte literal must be an inner-typed byte
+// array on both backends (int-literal emission broke this on the C backend
+// before the byte-literal nested path was added).
+fn test_nested_byte_escape() {
+    let xs: [][]byte = [[1, 2], [3, 4]]
+    let grown = make_byte(xs)
+    assert(len(grown) == 2)
+    assert(len(grown[0]) == 2)
+}
+
+fn make_byte(xs: [][]byte) -> [][]byte {
+    return xs
+}
+
+fn test_nested_byte_let_bind_append() {
+    let xs: [][]byte = [[1, 2], [3, 4]]
+    let grown = append(xs, [5, 6])
+    assert(len(grown) == 3)
+    assert(len(grown[2]) == 2)
+    assert(len(xs) == 2)
+}
