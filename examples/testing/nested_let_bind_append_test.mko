@@ -140,3 +140,25 @@ fn test_nested_byte_let_bind_append() {
     assert(len(grown[2]) == 2)
     assert(len(xs) == 2)
 }
+
+struct Box { data: [][]byte }
+
+// Struct-field retention of [][]byte: literal + escape through a struct
+// return must be byte-typed (the struct-field emission used to fall back to
+// int-typed nested arrays, and the field typecheck rejected [][]byte
+// literals outright). Struct literal is now emitted through the byte path.
+fn test_nested_byte_struct_field_escape() {
+    let b = Box { data: [[1, 2], [3, 4]] }
+    assert(len(b.data) == 2)
+    assert_eq(b.data[0][0], 1)
+    assert_eq(b.data[1][1], 4)
+}
+
+fn test_nested_byte_struct_field_append_escape() {
+    let xs: [][]byte = [[1, 2], [3, 4]]
+    let grown = append(xs, [5, 6])
+    let b = Box { data: grown }
+    assert(len(b.data) == 3)
+    assert_eq(b.data[2][0], 5)
+    assert_eq(b.data[2][1], 6)
+}

@@ -20922,6 +20922,11 @@ impl TypeChecker {
                             "struct `{sname}` has no field `{fname}`"
                         )));
                     };
+                    // Give the field value the declared field type as expected
+                    // context (nested byte literals, untyped literals, etc.),
+                    // mirroring the annotated let-bind path.
+                    let saved_expected = self.current_expected.clone();
+                    self.current_expected = Some(expected.clone());
                     let got = if matches!(fexpr, Expr::Int(_)) && is_literal_int_kind(expected) {
                         expected.clone()
                     } else if matches!(fexpr, Expr::String(_)) && *expected == Type::String {
@@ -20935,6 +20940,7 @@ impl TypeChecker {
                     } else {
                         self.check_expr(fexpr)?
                     };
+                    self.current_expected = saved_expected;
                     if !self.compatible(&got, expected) {
                         return Err(TypeError::new(format!(
                             "struct `{sname}` field `{fname}`: expected {}, got {}",

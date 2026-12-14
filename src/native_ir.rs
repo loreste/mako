@@ -12757,7 +12757,17 @@ impl<'a> FunctionLowerer<'a> {
                     let (index, field_ty) = structs.field(id, fname).ok_or_else(|| {
                         IrError::new(format!("native IR: unknown field `{fname}`"))
                     })?;
-                    let (v, vt, mut vo) = self.lower_expr(fexpr)?;
+                    // Nested [][]byte: literal field values must lower as
+                    // byte-array elements, not int-array elements.
+                    let (v, vt, mut vo) = if field_ty == Type::PtrSlice(MapValKind::ByteSlice) {
+                        if let Expr::Array(elems) = fexpr {
+                            self.lower_array_literal_with_type(elems, field_ty)?
+                        } else {
+                            self.lower_expr(fexpr)?
+                        }
+                    } else {
+                        self.lower_expr(fexpr)?
+                    };
                     if vt != field_ty {
                         return Err(IrError::new("native IR: struct field type mismatch"));
                     }

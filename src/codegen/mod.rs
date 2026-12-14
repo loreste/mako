@@ -6595,6 +6595,17 @@ impl Codegen {
         // struct typedef can use them as pointers before the full definition.
         {
             let mut fwd: Vec<String> = Vec::new();
+            // Built-in nested-slice types are already typedef'd by the
+            // MAKO_NESTED_ARRAY macro in runtime/mako_rt.h — forward-declaring
+            // them here would double-typedef ("typedef redefinition"). Only
+            // forward-declare codegen-emitted types ([]struct / maps).
+            let built_in_nested: [&str; 5] = [
+                "MakoArr_arr_int",
+                "MakoArr_arr_string",
+                "MakoArr_arr_float",
+                "MakoArr_arr_bool",
+                "MakoArr_arr_byte",
+            ];
             for info in self.structs.values() {
                 for (_fname, fty) in &info.fields {
                     let base = fty.trim_end_matches('*').trim();
@@ -6605,6 +6616,7 @@ impl Codegen {
                         || base.starts_with("MakoMapB_")
                         || base.starts_with("MakoMapK_"))
                         && !fwd.contains(&base.to_string())
+                        && !built_in_nested.contains(&base)
                     {
                         fwd.push(base.to_string());
                     }
@@ -40649,7 +40661,21 @@ impl Codegen {
                     }
                 }
                 for (fname, fexpr) in fields {
-                    let (fty, v) = self.emit_expr(fexpr);
+                    // Nested [][]byte literal in a struct field: inner arrays
+                    // must be byte-typed (same rule as annotated let-binds).
+                    let field_c_ty = info
+                        .as_ref()
+                        .and_then(|inf| inf.fields.iter().find(|(n, _)| n == fname))
+                        .map(|(_, t)| t.trim_end_matches('*').trim().to_string());
+                    let (fty, v) = if field_c_ty.as_deref() == Some("MakoArr_arr_byte") {
+                        if let Expr::Array(elems) = fexpr {
+                            self.emit_nested_byte_array_lit(elems)
+                        } else {
+                            self.emit_expr(fexpr)
+                        }
+                    } else {
+                        self.emit_expr(fexpr)
+                    };
                     let (fty, v) = Self::coerce_user_struct_value(&fty, v);
                     // Move a fresh/live owner into the field, but clone a borrowed alias.
                     // A bare move of a parameter stored the caller's buffer in
