@@ -62,28 +62,28 @@ fn codegen_b_back(pc_offset: int, target_offset: int) -> int {
     let imm = (target_offset - pc_offset) / 4
     return 0x17fffff0 | ((imm + 0x1000000) & 0xffffff)
 }
-fn codegen_bcond_ne(pc_offset: int, target_offset: int) -> int {
+fn codegen_bcond(pc_offset: int, target_offset: int, condition: int) -> int {
     let imm = (target_offset - pc_offset) / 4
-    return 0x54000000 | (1 << 0) | ((imm & 0x7ffff) << 5)
+    return 0x54000000 | (condition << 0) | ((imm & 0x7ffff) << 5)
 }
-
-fn codegen_bcond_ge(pc_offset: int, target_offset: int) -> int {
-    let imm = (target_offset - pc_offset) / 4
-    return 0x54000000 | (0xa << 0) | ((imm & 0x7ffff) << 5)
-}
-
-fn codegen_bcond_eq(pc_offset: int, target_offset: int) -> int {
-    let imm = (target_offset - pc_offset) / 4
-    return 0x54000000 | (imm & 0x7ffff) << 5
-}
+fn codegen_bcond_ne(pc_offset: int, target_offset: int) -> int { return codegen_bcond(pc_offset, target_offset, 1) }
+fn codegen_bcond_ge(pc_offset: int, target_offset: int) -> int { return codegen_bcond(pc_offset, target_offset, 0xa) }
+fn codegen_bcond_eq(pc_offset: int, target_offset: int) -> int { return codegen_bcond(pc_offset, target_offset, 0) }
 fn codegen_svc(imm: int) -> int { return 0xD4000000 | (imm << 5) | 1 }
 
-fn codegen_emit_instruction(sb: StrBuilder, instruction: int) -> int {
-    builder_write_byte(sb, byte(instruction % 256))
-    builder_write_byte(sb, byte((instruction / 256) % 256))
-    builder_write_byte(sb, byte((instruction / 65536) % 256))
-    builder_write_byte(sb, byte((instruction / 16777216) % 256))
+fn codegen_emit_le(sb: StrBuilder, value: int, count: int) -> int {
+    let mut i = 0
+    let mut v = value
+    while i < count {
+        builder_write_byte(sb, byte(v % 256))
+        v = v / 256
+        i = i + 1
+    }
     return 0
+}
+
+fn codegen_emit_instruction(sb: StrBuilder, instruction: int) -> int {
+    return codegen_emit_le(sb, instruction, 4)
 }
 
 // Emit the print_int runtime path. Input: integer in `value_reg` (x3..x11).
@@ -168,22 +168,19 @@ fn codegen_emit_print_int_path(sb: StrBuilder, value_reg: int) -> int {
 }
 
 fn codegen_emit_str_hex_byte(sb: StrBuilder, byte_value: int) -> int {
-    builder_write_byte(sb, byte(byte_value))
-    return 0
+    return codegen_emit_le(sb, byte_value, 1)
+}
+
+fn codegen_emit_u16(sb: StrBuilder, value: int) -> int {
+    return codegen_emit_le(sb, value, 2)
 }
 
 fn codegen_emit_u32(sb: StrBuilder, value: int) -> int {
-    codegen_emit_str_hex_byte(sb, value % 256)
-    codegen_emit_str_hex_byte(sb, (value / 256) % 256)
-    codegen_emit_str_hex_byte(sb, (value / 65536) % 256)
-    codegen_emit_str_hex_byte(sb, (value / 16777216) % 256)
-    return 0
+    return codegen_emit_le(sb, value, 4)
 }
 
 fn codegen_emit_u64(sb: StrBuilder, value: int) -> int {
-    codegen_emit_u32(sb, value % 4294967296)
-    codegen_emit_u32(sb, (value / 4294967296) % 4294967296)
-    return 0
+    return codegen_emit_le(sb, value, 8)
 }
 
 fn codegen_emit_padded_name(sb: StrBuilder, name: string) -> int {
@@ -243,12 +240,6 @@ fn codegen_emit_symtab_command(sb: StrBuilder, section_size: int) -> int {
     codegen_emit_u32(sb, 2)
     codegen_emit_u32(sb, str_offset)
     codegen_emit_u32(sb, 7)
-    return 0
-}
-
-fn codegen_emit_u16(sb: StrBuilder, value: int) -> int {
-    codegen_emit_str_hex_byte(sb, value % 256)
-    codegen_emit_str_hex_byte(sb, (value / 256) % 256)
     return 0
 }
 
