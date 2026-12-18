@@ -1,0 +1,9 @@
+pack main
+
+fn main() {
+    let x = (1 + 2) * 3
+    print_int(x)
+    let y = 5 - 100
+    print_int(y)
+    print_int(-99999)
+}

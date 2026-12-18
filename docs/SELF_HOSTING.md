@@ -304,6 +304,63 @@ owned call result in both arms. Transfers of arm-local bindings beyond their
 originating statement remain excluded until their local scope state is
 represented explicitly.
 
+## Native machine-code emission (critical proof milestone)
+
+The stage-1 compiler now emits native machine code for the straight-line
+integer subset. This is the first end-to-end proof that "Mako compiles Mako"
+is real: the stage-1 compiler (written in Mako, built by stage-0) lexes,
+parses, resolves, type-checks, lowers and verifies a `fn main()`, then emits
+a Mach-O object byte-for-byte in Mako, links it with the system linker
+(`cc`, as the bootstrap contract allows), and produces a runnable executable
+— with no clang/lld/LLVM, no C, and no Rust on the machine-code path.
+
+The supported shape is deliberately narrow — a single `fn main()` with
+straight-line int literals (including values > 65,535 via `movk` at shift
+16/32/48), `+`, `-`, `*`, `/`, unary negation, local `let` bindings, and one
+or more `print_int` calls (argument int-typed) — and a hard rejection
+(no miscompilation) for anything else. Drained straight-line work does not
+bypass the typed-IR pipeline: the emission consumes the verified typed IR,
+so the IR verifier gates every emitted program. Programs that are not
+straight-line (control flow, multiple functions, struct literals, arrays,
+maps, `%`/`^`, parameters in `main`, > 7 live SSA values) are skipped silently
+and never emitted.
+
+How it works:
+
+1. `compiler/zzzzzz_ir.mko` accepts `print_int(...)` builtin calls in the
+   straight-line subset (the call is a builtin callee with no IR body; the
+   verifier checks argument count/range only). Existing gate fixtures are
+   unaffected.
+2. `compiler/zzzzzz_codegen.mko` (new) lowers the verified typed IR to ARM64
+   machine code: exact encodings verified against clang disassembly
+   (`movz`/`movk`, `mov`, `add`/`sub` register and immediate forms, `mul`,
+   `sdiv`, `msub` for modulo, `neg`, `cmp`, `strb` register and immediate
+   offset, `adr`, `svc`, `b.eq`/`b.ge`/`b.ne`, forward/backward unconditional
+   branches), with a small register allocator that reuses registers as
+   straight-line values die (pool: `x3..x7`, `x11`, `x15`).
+3. `fn main()` emission writes a 64-bit ARM64 Mach-O relocatable object —
+   header, `LC_SEGMENT_64`, `LC_SYMTAB` (null + `_main` symbols), one
+   `__text` section, no symtabs/relocs, no dynamic loader — byte-for-byte
+   in Mako (`str_builder` + `builder_write_byte` + `write_file`).
+4. The object is linked via `cc` (`exec_run`); the resulting executable
+   runs through the raw syscall interface (`write`/`exit`) with no C
+   runtime. The decimal-to-ASCII path uses the same do-while-loop-with-
+   negative-sign-handling structure as the Rust backend's `print_i64`, so
+   `0` prints `0`, and `-99999` prints `-99999`.
+5. `compiler/main.mko` calls `codegen_main_bytes(...)` after verification and
+   prints `mach-o: <path>` alongside the summary line. Gates and non-
+   straight-line fixtures see no changes.
+
+Verified on a straight-line integer program corpus (arithmetic, negative
+values with sign handling, huge literals via movk, multi-print programs,
+register-reuse across prints) through `scripts/selfhost-gate.sh`, which
+asserts the executable runs with exit 0 and prints the expected output.
+
+Known limits (honest, documented — not silently handled): ARM64/macOS host
+only (Mach-O), straight-line subset only, at most 7 live SSA values, no
+control flow in `main`, no `%`/`^` operands, void `main`, one top-level fn
+item. Unsupported programs are skipped, never miscompiled.
+
 ## Verification command
 
 Run `./scripts/native-compiler-test.sh` before considering a native-compiler

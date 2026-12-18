@@ -267,6 +267,19 @@ fn ir_parse_decimal_int(source: string, token: Token) -> int {
     return value
 }
 
+fn statement_is_print_int_call(statements: []StmtNode, expressions: []ExprNode, statement: int, source: string, tokens: []Token) -> bool {
+    let stmt = statements[statement]
+    let root = stmt.expr_root
+    if root < 0 or root >= len(expressions) { return false }
+    let call = expressions[root]
+    if call.kind != EXPR_CALL { return false }
+    if call.left < 0 or call.left >= len(expressions) { return false }
+    let callee = expressions[call.left]
+    if callee.kind != EXPR_IDENT { return false }
+    if token_text(source, tokens[callee.token]) != "print_int" { return false }
+    return true
+}
+
 fn lower_typed_ir(
     source: string,
     tokens: []Token,
@@ -333,6 +346,8 @@ fn lower_typed_ir(
                     if_statement = statement_index
                 } else if statement.kind == STMT_RETURN {
                     return_count = return_count + 1
+                } else if statement.kind == STMT_EXPR and statement_is_print_int_call(statements, expressions, statement_index, source, tokens) {
+                    // print_int call statement: emitted as a side-effecting builtin call
                 } else if statement.kind != STMT_LET {
                     supported = false
                 }
@@ -449,7 +464,8 @@ fn lower_typed_ir(
                     steps = steps + 1
                 }
                 if callee < 0 or callee >= len(expressions) or expressions[callee].kind != EXPR_IDENT or
-                    semantic_function_signature(signatures, symbols, expression_symbols, callee) < 0 {
+                    (semantic_function_signature(signatures, symbols, expression_symbols, callee) < 0 and
+                        token_text(source, tokens[expressions[callee].token]) != "print_int") {
                     supported = false
                 }
             }
@@ -1456,46 +1472,65 @@ fn verify_typed_ir(
                 return IrVerification { ok: false, error: "IR call has invalid argument range", checked_values: 0 }
             }
             let mut callee_index = -1
-            let mut candidate_index = 0
-            while candidate_index < len(functions) {
-                if functions[candidate_index].item == call_site.callee_item { callee_index = candidate_index }
-                candidate_index = candidate_index + 1
-            }
-            if callee_index < 0 {
-                return IrVerification { ok: false, error: "IR call targets a function without an IR body", checked_values: 0 }
-            }
-            let callee = functions[callee_index]
-            if call_site.argument_count != callee.parameter_count {
-                return IrVerification { ok: false, error: "IR call argument count does not match callee", checked_values: 0 }
-            }
-            let callee_entry = blocks[callee.entry_block]
-            let mut argument_offset = 0
-            while argument_offset < call_site.argument_count {
-                let argument_index = call_site.argument_start + argument_offset
-                if call_argument_owners[argument_index] >= 0 {
-                    return IrVerification { ok: false, error: "IR call argument belongs to multiple call sites", checked_values: 0 }
+            if call_site.callee_item >= 0 {
+                let mut candidate_index = 0
+                while candidate_index < len(functions) {
+                    if functions[candidate_index].item == call_site.callee_item { callee_index = candidate_index }
+                    candidate_index = candidate_index + 1
                 }
-                call_argument_owners[argument_index] = instruction.aux
-                let argument = call_arguments[argument_index]
-                if argument < 0 or argument >= value_count or definitions[argument] == 0 {
+            }
+            if call_site.callee_item < 0 {
+                // Builtin callee (e.g. print_int) has no IR body; check the
+                // argument count and value range only.
+                if call_site.argument_count != 1 {
+                    return IrVerification { ok: false, error: "builtin call has unexpected argument count", checked_values: 0 }
+                }
+                let builtin_argument = call_arguments[call_site.argument_start]
+                if builtin_argument < 0 or builtin_argument >= value_count or definitions[builtin_argument] == 0 {
                     return IrVerification { ok: false, error: "IR call uses undefined argument value", checked_values: 0 }
                 }
-                if value_owners[argument] != owner_function {
-                    return IrVerification { ok: false, error: "IR call argument crosses function boundary", checked_values: 0 }
+                if call_argument_owners[call_site.argument_start] >= 0 {
+                    return IrVerification { ok: false, error: "IR call argument belongs to multiple call sites", checked_values: 0 }
                 }
-                let definition_block = instruction_owners[definitions[argument] - 1]
-                if definition_block != owner_block and definition_block != entry_block {
-                    return IrVerification { ok: false, error: "IR call argument does not dominate call", checked_values: 0 }
+                call_argument_owners[call_site.argument_start] = instruction.aux
+                call_site_references[instruction.aux] = call_site_references[instruction.aux] + 1
+            } else {
+                if callee_index < 0 {
+                    return IrVerification { ok: false, error: "IR call targets a function without an IR body", checked_values: 0 }
                 }
-                let parameter_instruction = callee_entry.instruction_start + argument_offset
-                if parameter_instruction >= callee_entry.instruction_start + callee_entry.instruction_count or
-                    instructions[parameter_instruction].op != IR_PARAM or
-                    instructions[parameter_instruction].type_kind != instructions[definitions[argument] - 1].type_kind {
-                    return IrVerification { ok: false, error: "IR call argument type does not match callee parameter", checked_values: 0 }
+                let callee = functions[callee_index]
+                if call_site.argument_count != callee.parameter_count {
+                    return IrVerification { ok: false, error: "IR call argument count does not match callee", checked_values: 0 }
                 }
-                argument_offset = argument_offset + 1
+                let callee_entry = blocks[callee.entry_block]
+                let mut argument_offset = 0
+                while argument_offset < call_site.argument_count {
+                    let argument_index = call_site.argument_start + argument_offset
+                    if call_argument_owners[argument_index] >= 0 {
+                        return IrVerification { ok: false, error: "IR call argument belongs to multiple call sites", checked_values: 0 }
+                    }
+                    call_argument_owners[argument_index] = instruction.aux
+                    let argument = call_arguments[argument_index]
+                    if argument < 0 or argument >= value_count or definitions[argument] == 0 {
+                        return IrVerification { ok: false, error: "IR call uses undefined argument value", checked_values: 0 }
+                    }
+                    if value_owners[argument] != owner_function {
+                        return IrVerification { ok: false, error: "IR call argument crosses function boundary", checked_values: 0 }
+                    }
+                    let definition_block = instruction_owners[definitions[argument] - 1]
+                    if definition_block != owner_block and definition_block != entry_block {
+                        return IrVerification { ok: false, error: "IR call argument does not dominate call", checked_values: 0 }
+                    }
+                    let parameter_instruction = callee_entry.instruction_start + argument_offset
+                    if parameter_instruction >= callee_entry.instruction_start + callee_entry.instruction_count or
+                        instructions[parameter_instruction].op != IR_PARAM or
+                        instructions[parameter_instruction].type_kind != instructions[definitions[argument] - 1].type_kind {
+                        return IrVerification { ok: false, error: "IR call argument type does not match callee parameter", checked_values: 0 }
+                    }
+                    argument_offset = argument_offset + 1
+                }
+                call_site_references[instruction.aux] = call_site_references[instruction.aux] + 1
             }
-            call_site_references[instruction.aux] = call_site_references[instruction.aux] + 1
         }
         if instruction.op == IR_CONST {
             if instruction.aux < 0 or instruction.aux >= len(constants) {

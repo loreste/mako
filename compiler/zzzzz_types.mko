@@ -258,6 +258,11 @@ fn infer_semantic_types(
                         let name = token_text(source, tokens[callee.token])
                         if name == "len" or name == "cap" { inferred = SEM_INT }
                         if name == "format_int" { inferred = SEM_STRING }
+                        if name == "print_int" {
+                            let argument = expression.right
+                            let argument_type = if argument >= 0 and argument < len(expression_types) { expression_types[argument] } else { SEM_UNKNOWN }
+                            if argument_type == SEM_INT { inferred = SEM_INT }
+                        }
                     }
                     if inferred == SEM_UNKNOWN {
                         inferred = semantic_function_result(

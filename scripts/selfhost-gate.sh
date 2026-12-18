@@ -398,4 +398,26 @@ if [[ "$format_argument_result" != *":2:30: argument type mismatch: expected int
   exit 1
 fi
 
+# Straight-line integer program emission gate: the stage-1 compiler emits a
+# Mach-O object and links it; the resulting executable must print the expected
+# output through the raw syscall path.
+straight_result="$("$stage1" "$repo_dir/compiler/testdata/straight_line_integer.mko")"
+if [[ "$straight_result" != *"mach-o: "* ]]; then
+  echo "selfhost frontend gate: straight-line emission did not fire" >&2
+  exit 1
+fi
+straight_exe="$(echo "$straight_result" | sed -n 's/^mach-o: //p')"
+if [[ -z "$straight_exe" || ! -x "$straight_exe" ]]; then
+  echo "selfhost frontend gate: straight-line executable not produced" >&2
+  exit 1
+fi
+straight_output="$("$straight_exe" 2>&1)"
+straight_expected="9
+-95
+-99999"
+if [[ "$straight_output" != "$straight_expected" ]]; then
+  echo "selfhost frontend gate: straight-line output mismatch: '$straight_output'" >&2
+  exit 1
+fi
+
 echo "selfhost frontend gate: ok"

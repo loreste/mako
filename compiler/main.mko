@@ -138,4 +138,21 @@ fn main() {
         " ir_skipped " + format_int(ir.skipped_functions) +
         " ir_verified " + format_int(ir_verification.checked_values)
     )
+    // Straight-line integer program emission: emit a Mach-O object for the
+    // single-function `fn main()` subset (int literals, + - * /, negation,
+    // let bindings, print_int) and link it with the system linker. Non-straight-line
+    // programs are silently skipped.
+    let codegen = codegen_main_bytes(source, result.tokens, parsed.items, ir)
+    if codegen.ok {
+        let obj_path = temp_file("mako-selfhost")
+        write_file(obj_path, codegen.object_bytes)
+        let exe_path = temp_file("mako-selfhost-exe")
+        let link_rc = exec_run("cc -o " + exe_path + " " + obj_path)
+        remove_file(obj_path)
+        if link_rc != 0 {
+            print("mach-o link failed: exit " + format_int(link_rc))
+            exit(1)
+        }
+        print("mach-o: " + exe_path)
+    }
 }

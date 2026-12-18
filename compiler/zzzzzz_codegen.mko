@@ -1,0 +1,511 @@
+// Mach-O object emission for straight-line integer programs.
+//
+// This is the critical proof that the self-hosted stage-1 compiler can emit
+// machine code without relying on the Rust compiler, the C backend, or a
+// clang/llvm invocation. It covers exactly one program shape: a single
+// `fn main()` with straight-line int literals, int binary arithmetic
+// (+ - * /), unary negation, local `let` bindings, one or more `print_int`
+// calls (argument must be int-typed), and no return statements. Anything
+// else is rejected rather than silently miscompiled.
+//
+// The emitted Mach-O is linked through the system linker (cc), which the
+// bootstrap contract explicitly allows. The generated code prints through
+// the raw syscall interface (write/exit), not through C, so the user-facing
+// binary has no C dependency.
+
+const MAKO_O_MAGIC = 0xfeedfacf
+const MAKO_O_CPU_TYPE_ARM64 = 0x100000c
+const MAKO_O_FILE_TYPE_OBJECT = 1
+const MAKO_O_LC_SEGMENT_64 = 0x19
+const MAKO_O_LC_SYMTAB = 0x2
+
+struct CodegenResult {
+    ok: bool
+    error: string
+    object_bytes: string
+}
+
+fn codegen_movz_w(reg: int, imm: int) -> int { return 0x52800000 | (imm << 5) | reg }
+fn codegen_movk(reg: int, imm16: int, shift: int) -> int { return 0xF2800000 | ((8 + shift / 8) << 20) | (imm16 << 5) | reg }
+
+fn codegen_emit_mov_literal(sb: StrBuilder, reg: int, value: int) -> int {
+    codegen_emit_instruction(sb, codegen_movz(reg, value % 65536))
+    if value / 65536 > 0 {
+        codegen_emit_instruction(sb, codegen_movk(reg, (value / 65536) % 65536, 16))
+    }
+    if value / 4294967296 > 0 {
+        codegen_emit_instruction(sb, codegen_movk(reg, (value / 4294967296) % 65536, 32))
+    }
+    if value / 281474976710656 > 0 {
+        codegen_emit_instruction(sb, codegen_movk(reg, (value / 281474976710656) % 65536, 48))
+    }
+    return 0
+}
+fn codegen_movz(reg: int, imm: int) -> int { return 0xD2800000 | (imm << 5) | reg }
+fn codegen_mov_reg(dst: int, src: int) -> int { return 0xAA0003E0 | (src << 16) | dst }
+fn codegen_add_imm(dst: int, rn: int, imm: int) -> int { return 0x91000000 | (imm << 10) | (rn << 5) | dst }
+fn codegen_add_reg(dst: int, s1: int, s2: int) -> int { return 0x8B000000 | (s1 << 5) | dst | (s2 << 16) }
+fn codegen_sub_imm(dst: int, rn: int, imm: int) -> int { return 0xD1000000 | (imm << 10) | (rn << 5) | dst }
+fn codegen_sub_reg(dst: int, s1: int, s2: int) -> int { return 0xCB000000 | (s1 << 5) | dst | (s2 << 16) }
+fn codegen_mul_reg(dst: int, s1: int, s2: int) -> int { return 0x9B000000 | (s1 << 5) | (31 << 10) | dst | (s2 << 16) }
+fn codegen_sdiv_reg(dst: int, s1: int, s2: int) -> int { return 0x9AC00000 | (s1 << 5) | (3 << 10) | dst | (s2 << 16) }
+fn codegen_msub_reg(dst: int, s1: int, s2: int, xr: int) -> int { return 0x9B000000 | (s1 << 5) | (xr << 10) | (1 << 15) | dst | (s2 << 16) }
+fn codegen_neg_reg(dst: int, src: int) -> int { return 0xCB000000 | (src << 16) | (31 << 5) | dst }
+fn codegen_cmp_xzr(src: int) -> int { return 0xEB000000 | (src << 5) | (31 << 16) | 31 }
+fn codegen_strb_imm(rt: int, rn: int, imm: int) -> int { return 0x39000000 | (imm << 10) | (rn << 5) | rt }
+fn codegen_strb_reg(rt: int, rn: int, rm: int) -> int { return 0x38200000 | (26 << 10) | (rn << 5) | (rm << 16) | rt }
+fn codegen_b_fwd(pc_offset: int, target_offset: int) -> int {
+    let imm = (target_offset - pc_offset) / 4
+    return 0x14000000 | imm
+}
+fn codegen_b_back(pc_offset: int, target_offset: int) -> int {
+    let imm = (target_offset - pc_offset) / 4
+    return 0x17fffff0 | ((imm + 0x1000000) & 0xffffff)
+}
+fn codegen_bcond_ne(pc_offset: int, target_offset: int) -> int {
+    let imm = (target_offset - pc_offset) / 4
+    return 0x54000000 | (1 << 0) | ((imm & 0x7ffff) << 5)
+}
+
+fn codegen_bcond_ge(pc_offset: int, target_offset: int) -> int {
+    let imm = (target_offset - pc_offset) / 4
+    return 0x54000000 | (0xa << 0) | ((imm & 0x7ffff) << 5)
+}
+
+fn codegen_bcond_eq(pc_offset: int, target_offset: int) -> int {
+    let imm = (target_offset - pc_offset) / 4
+    return 0x54000000 | (imm & 0x7ffff) << 5
+}
+fn codegen_svc(imm: int) -> int { return 0xD4000000 | (imm << 5) | 1 }
+
+fn codegen_emit_instruction(sb: StrBuilder, instruction: int) -> int {
+    builder_write_byte(sb, byte(instruction % 256))
+    builder_write_byte(sb, byte((instruction / 256) % 256))
+    builder_write_byte(sb, byte((instruction / 65536) % 256))
+    builder_write_byte(sb, byte((instruction / 16777216) % 256))
+    return 0
+}
+
+// Emit the print_int runtime path. Input: integer in `value_reg` (x3..x11).
+// The path computes the decimal digits into a 32-byte stack buffer and
+// writes them through the write syscall, leaving the exit (0) for the caller.
+fn codegen_emit_print_int_path(sb: StrBuilder, value_reg: int) -> int {
+    // mov x8, value
+    codegen_emit_instruction(sb, codegen_mov_reg(8, value_reg))
+    // sub sp, sp, #32
+    codegen_emit_instruction(sb, codegen_sub_imm(31, 31, 32))
+    // mov x9, sp (add x9, sp, #0)
+    codegen_emit_instruction(sb, codegen_add_imm(9, 31, 0))
+    // movz w10, #10
+    codegen_emit_instruction(sb, codegen_movz_w(10, 10))
+    // strb w10, [x9, #31]
+    codegen_emit_instruction(sb, codegen_strb_imm(10, 9, 31))
+    // mov x19, x8
+    codegen_emit_instruction(sb, codegen_mov_reg(19, 8))
+    // cmp x8, xzr
+    codegen_emit_instruction(sb, codegen_cmp_xzr(8))
+    // b.ge str_neg_skip (skip negation if x8 >= 0)
+    let neg_skip = builder_len(sb) + 2 * 4
+    codegen_emit_instruction(sb, codegen_bcond_ge(builder_len(sb), neg_skip))
+    // neg x19, x19 (compute magnitude)
+    codegen_emit_instruction(sb, codegen_neg_reg(19, 19))
+    // str_neg_skip:
+    // movz x10, #10
+    codegen_emit_instruction(sb, codegen_movz(10, 10))
+    // movz x12, #31
+    codegen_emit_instruction(sb, codegen_movz(12, 31))
+    // movz x13, #1
+    codegen_emit_instruction(sb, codegen_movz(13, 1))
+    // mov x14, x19
+    codegen_emit_instruction(sb, codegen_mov_reg(14, 19))
+    // loop_start
+    let loop_start = builder_len(sb)
+    // sdiv x17, x14, x10
+    codegen_emit_instruction(sb, codegen_sdiv_reg(17, 14, 10))
+    // msub x18, x10, x17, x14
+    codegen_emit_instruction(sb, codegen_msub_reg(18, 10, 17, 14))
+    // add x18, x18, #48
+    codegen_emit_instruction(sb, codegen_add_imm(18, 18, 48))
+    // sub x12, x12, #1
+    codegen_emit_instruction(sb, codegen_sub_imm(12, 12, 1))
+    // strb w18, [x9, x12]
+    codegen_emit_instruction(sb, codegen_strb_reg(18, 9, 12))
+    // add x13, x13, #1
+    codegen_emit_instruction(sb, codegen_add_imm(13, 13, 1))
+    // sdiv x14, x14, x10
+    codegen_emit_instruction(sb, codegen_sdiv_reg(14, 14, 10))
+    // cmp x14, xzr
+    codegen_emit_instruction(sb, codegen_cmp_xzr(14))
+    // b.ne loop — loop while remaining != 0
+    codegen_emit_instruction(sb, codegen_bcond_ne(builder_len(sb), loop_start))
+    // sign_check: re-check sign of x8 (x8 unchanged)
+    codegen_emit_instruction(sb, codegen_cmp_xzr(8))
+    // b.ge sign_skip (if x8 >= 0, skip negative write)
+    let sign_skip_offset = builder_len(sb) + 6 * 4
+    codegen_emit_instruction(sb, codegen_bcond_ge(builder_len(sb), sign_skip_offset))
+    // sub x20, x12, #1
+    codegen_emit_instruction(sb, codegen_sub_imm(20, 12, 1))
+    // movz w19, #45 ('-')
+    codegen_emit_instruction(sb, codegen_movz_w(19, 45))
+    // strb w19, [x9, x20]
+    codegen_emit_instruction(sb, codegen_strb_reg(19, 9, 20))
+    // add x13, x13, #1
+    codegen_emit_instruction(sb, codegen_add_imm(13, 13, 1))
+    // mov x12, x20
+    codegen_emit_instruction(sb, codegen_mov_reg(12, 20))
+    // sign_skip:
+    // add x1, x9, x12
+    codegen_emit_instruction(sb, codegen_add_reg(1, 9, 12))
+    // mov x0, #1 (fd stdout)
+    codegen_emit_instruction(sb, codegen_movz(0, 1))
+    // mov x2, x13 (length)
+    codegen_emit_instruction(sb, codegen_mov_reg(2, 13))
+    // mov x16, #4 (write syscall)
+    codegen_emit_instruction(sb, codegen_movz(16, 4))
+    // svc #0x80
+    codegen_emit_instruction(sb, codegen_svc(0x80))
+    return 0
+}
+
+fn codegen_emit_str_hex_byte(sb: StrBuilder, byte_value: int) -> int {
+    builder_write_byte(sb, byte(byte_value))
+    return 0
+}
+
+fn codegen_emit_u32(sb: StrBuilder, value: int) -> int {
+    codegen_emit_str_hex_byte(sb, value % 256)
+    codegen_emit_str_hex_byte(sb, (value / 256) % 256)
+    codegen_emit_str_hex_byte(sb, (value / 65536) % 256)
+    codegen_emit_str_hex_byte(sb, (value / 16777216) % 256)
+    return 0
+}
+
+fn codegen_emit_u64(sb: StrBuilder, value: int) -> int {
+    codegen_emit_u32(sb, value % 4294967296)
+    codegen_emit_u32(sb, (value / 4294967296) % 4294967296)
+    return 0
+}
+
+fn codegen_emit_padded_name(sb: StrBuilder, name: string) -> int {
+    builder_write(sb, name)
+    let mut i = str_len(name)
+    while i < 16 {
+        codegen_emit_str_hex_byte(sb, 0)
+        i = i + 1
+    }
+    return 0
+}
+
+fn codegen_emit_header(sb: StrBuilder) -> int {
+    codegen_emit_u32(sb, MAKO_O_MAGIC)
+    codegen_emit_u32(sb, MAKO_O_CPU_TYPE_ARM64)
+    codegen_emit_u32(sb, 0)
+    codegen_emit_u32(sb, MAKO_O_FILE_TYPE_OBJECT)
+    codegen_emit_u32(sb, 2)
+    codegen_emit_u32(sb, 152 + 24)
+    codegen_emit_u32(sb, 0)
+    codegen_emit_u32(sb, 0)
+    return 0
+}
+
+fn codegen_emit_segment_command(sb: StrBuilder, section_size: int) -> int {
+    codegen_emit_u32(sb, MAKO_O_LC_SEGMENT_64)
+    codegen_emit_u32(sb, 152)
+    codegen_emit_padded_name(sb, "__TEXT")
+    codegen_emit_u64(sb, 0)
+    codegen_emit_u64(sb, section_size)
+    codegen_emit_u64(sb, 0x100)
+    codegen_emit_u64(sb, section_size)
+    codegen_emit_u32(sb, 5)
+    codegen_emit_u32(sb, 5)
+    codegen_emit_u32(sb, 1)
+    codegen_emit_u32(sb, 0)
+    codegen_emit_padded_name(sb, "__text")
+    codegen_emit_padded_name(sb, "__TEXT")
+    codegen_emit_u64(sb, 0)
+    codegen_emit_u64(sb, section_size)
+    codegen_emit_u64(sb, 0x100)
+    codegen_emit_u32(sb, 2)
+    codegen_emit_u32(sb, 0)
+    codegen_emit_u32(sb, 0)
+    codegen_emit_u32(sb, 0x80000400)
+    codegen_emit_u32(sb, 0)
+    codegen_emit_u32(sb, 0)
+    return 0
+}
+
+fn codegen_emit_symtab_command(sb: StrBuilder, section_size: int) -> int {
+    let sym_offset = 0x100 + section_size
+    let str_offset = sym_offset + 32
+    codegen_emit_u32(sb, MAKO_O_LC_SYMTAB)
+    codegen_emit_u32(sb, 24)
+    codegen_emit_u32(sb, sym_offset)
+    codegen_emit_u32(sb, 2)
+    codegen_emit_u32(sb, str_offset)
+    codegen_emit_u32(sb, 7)
+    return 0
+}
+
+fn codegen_emit_u16(sb: StrBuilder, value: int) -> int {
+    codegen_emit_str_hex_byte(sb, value % 256)
+    codegen_emit_str_hex_byte(sb, (value / 256) % 256)
+    return 0
+}
+
+fn codegen_emit_symtab(sb: StrBuilder) -> int {
+    // null symbol: n_strx=0, n_type=0, n_sect=0, n_desc=0, n_value=0 (16 bytes)
+    codegen_emit_u32(sb, 0)
+    codegen_emit_str_hex_byte(sb, 0)
+    codegen_emit_str_hex_byte(sb, 0)
+    codegen_emit_u16(sb, 0)
+    codegen_emit_u64(sb, 0)
+    // _main: n_strx=1, n_type=N_SECT|N_EXT=0x0f, n_sect=1, n_desc=0, n_value=0 (16 bytes)
+    codegen_emit_u32(sb, 1)
+    codegen_emit_str_hex_byte(sb, 0x0f)
+    codegen_emit_str_hex_byte(sb, 1)
+    codegen_emit_u16(sb, 0)
+    codegen_emit_u64(sb, 0)
+    return 0
+}
+
+fn codegen_emit_strtab(sb: StrBuilder) -> int {
+    builder_write_byte(sb, byte(0))
+    builder_write(sb, "_main")
+    builder_write_byte(sb, byte(0))
+    return 0
+}
+
+fn codegen_main_bytes(source: string, tokens: []Token, items: []TopItem, ir: TypedIr) -> CodegenResult {
+    // locate main
+    let mut main_item = -1
+    let mut i = 0
+    while i < len(items) {
+        if items[i].kind == ITEM_FN {
+            let name = source[items[i].name_start:items[i].name_end]
+            if name == "main" { main_item = i }
+        }
+        i = i + 1
+    }
+    if main_item < 0 {
+        return CodegenResult { ok: false, error: "no main function", object_bytes: "" }
+    }
+    // require main be the only top-level function — honest minimal subset
+    let mut fn_count = 0
+    let mut j = 0
+    while j < len(items) {
+        if items[j].kind == ITEM_FN { fn_count = fn_count + 1 }
+        j = j + 1
+    }
+    if fn_count > 1 {
+        return CodegenResult { ok: false, error: "straight-line emission requires a single top-level function (main)", object_bytes: "" }
+    }
+    // find main in the typed IR
+    let mut main_fn = -1
+    let mut k = 0
+    while k < len(ir.functions) {
+        if ir.functions[k].item == main_item { main_fn = k }
+        k = k + 1
+    }
+    if main_fn < 0 {
+        return CodegenResult { ok: false, error: "main did not lower to the typed IR", object_bytes: "" }
+    }
+
+    let block = ir.blocks[ir.functions[main_fn].entry_block]
+    let block_end = block.instruction_start + block.instruction_count
+    let instructions = ir.instructions
+    let constants = ir.constants
+    let call_sites = ir.call_sites
+    let call_arguments = ir.call_arguments
+
+    // Register allocation: straight-line values are read at most once, so
+    // registers can be reused as values die. Compute the last-use position of
+    // each value, then assign pool registers in definition order, reusing any
+    // register whose previous owner has already died.
+    let ssa_reg_pool = [3, 4, 5, 6, 7, 11, 15]
+
+    // last-use position (instruction index) for each SSA value
+    let mut last_use = make([]int, ir.value_count, ir.value_count)
+    let mut u_i = 0
+    while u_i < ir.value_count { last_use[u_i] = -1; u_i = u_i + 1 }
+    let mut inst_def = 0
+    while inst_def < block_end {
+        let instruction = instructions[inst_def]
+        if instruction.op == IR_UNARY and instruction.left >= 0 and instruction.left < ir.value_count {
+            last_use[instruction.left] = inst_def
+        } else if instruction.op == IR_BINARY {
+            if instruction.left >= 0 and instruction.left < ir.value_count { last_use[instruction.left] = inst_def }
+            if instruction.right >= 0 and instruction.right < ir.value_count { last_use[instruction.right] = inst_def }
+        } else if instruction.op == IR_CALL {
+            if instruction.aux >= 0 and instruction.aux < len(call_sites) {
+                let call_site = call_sites[instruction.aux]
+                let argument_index = call_site.argument_start
+                if argument_index >= 0 and argument_index < len(call_arguments) {
+                    let argument = call_arguments[argument_index]
+                    if argument >= 0 and argument < ir.value_count { last_use[argument] = inst_def }
+                }
+            }
+        } else if instruction.op == IR_RETURN and instruction.left >= 0 and instruction.left < ir.value_count {
+            last_use[instruction.left] = inst_def
+        }
+        inst_def = inst_def + 1
+    }
+
+    // definition instruction for each SSA value
+    let mut def_inst = make([]int, ir.value_count, ir.value_count)
+    let mut v_i = 0
+    while v_i < ir.value_count { def_inst[v_i] = -1; v_i = v_i + 1 }
+    inst_def = block.instruction_start
+    while inst_def < block_end {
+        let instruction = instructions[inst_def]
+        if instruction.result >= 0 and instruction.result < ir.value_count {
+            def_inst[instruction.result] = inst_def
+        }
+        inst_def = inst_def + 1
+    }
+
+    let mut registers = make([]int, ir.value_count, ir.value_count)
+    let mut v2 = 0
+    while v2 < ir.value_count {
+        if last_use[v2] < 0 {
+            // unused value: no register needed
+            registers[v2] = 0
+        } else {
+            let def_position = def_inst[v2]
+            let mut assigned = -1
+            let mut pool_i = 0
+            while pool_i < len(ssa_reg_pool) {
+                let candidate = ssa_reg_pool[pool_i]
+                let mut conflict = false
+                let mut u2 = 0
+                while u2 < ir.value_count {
+                    if u2 != v2 and def_inst[u2] >= 0 and last_use[u2] >= 0 and
+                        registers[u2] == candidate and
+                        def_inst[u2] <= last_use[v2] and last_use[u2] >= def_position {
+                        conflict = true
+                    }
+                    u2 = u2 + 1
+                }
+                if not conflict {
+                    assigned = candidate
+                    break
+                }
+                pool_i = pool_i + 1
+            }
+            if assigned < 0 {
+                return CodegenResult { ok: false, error: "straight-line emission: too many live SSA values", object_bytes: "" }
+            }
+            registers[v2] = assigned
+        }
+        v2 = v2 + 1
+    }
+
+    let mut code = str_builder()
+    let mut emitted_print = 0
+
+    let mut inst = block.instruction_start
+    while inst < block_end {
+        let instruction = instructions[inst]
+        if instruction.op == IR_PARAM {
+            return CodegenResult { ok: false, error: "straight-line emission: main must not have parameters", object_bytes: "" }
+        } else if instruction.op == IR_CONST {
+            if instruction.aux < 0 or instruction.aux >= len(constants) {
+                return CodegenResult { ok: false, error: "IR constant out of range", object_bytes: "" }
+            }
+            let constant = constants[instruction.aux]
+            let value = constant.int_value
+            if value < 0 {
+                return CodegenResult { ok: false, error: "straight-line emission: negative integer literals are not supported", object_bytes: "" }
+            }
+            if value > 9223372036854775807 {
+                return CodegenResult { ok: false, error: "straight-line emission: integer constant too large", object_bytes: "" }
+            }
+            let reg = registers[instruction.result]
+            codegen_emit_mov_literal(code, reg, value)
+        } else if instruction.op == IR_UNARY {
+            if instruction.left < 0 or instruction.left >= ir.value_count {
+                return CodegenResult { ok: false, error: "IR unary has invalid operand", object_bytes: "" }
+            }
+            if instruction.aux != TK_MINUS {
+                return CodegenResult { ok: false, error: "straight-line emission: unsupported unary operator", object_bytes: "" }
+            }
+            let reg = registers[instruction.result]
+            let src = registers[instruction.left]
+            codegen_emit_instruction(code, codegen_neg_reg(reg, src))
+        } else if instruction.op == IR_BINARY {
+            if instruction.left < 0 or instruction.left >= ir.value_count {
+                return CodegenResult { ok: false, error: "IR binary has invalid left operand", object_bytes: "" }
+            }
+            if instruction.right < 0 or instruction.right >= ir.value_count {
+                return CodegenResult { ok: false, error: "IR binary has invalid right operand", object_bytes: "" }
+            }
+            let reg = registers[instruction.result]
+            let left = registers[instruction.left]
+            let right = registers[instruction.right]
+            if instruction.aux == TK_PLUS {
+                codegen_emit_instruction(code, codegen_add_reg(reg, left, right))
+            } else if instruction.aux == TK_MINUS {
+                codegen_emit_instruction(code, codegen_sub_reg(reg, left, right))
+            } else if instruction.aux == TK_STAR {
+                codegen_emit_instruction(code, codegen_mul_reg(reg, left, right))
+            } else if instruction.aux == TK_SLASH {
+                codegen_emit_instruction(code, codegen_sdiv_reg(reg, left, right))
+            } else {
+                return CodegenResult { ok: false, error: "straight-line emission: unsupported binary operator", object_bytes: "" }
+            }
+        } else if instruction.op == IR_CALL {
+            if instruction.aux < 0 or instruction.aux >= len(call_sites) {
+                return CodegenResult { ok: false, error: "IR call out of range", object_bytes: "" }
+            }
+            let call_site = call_sites[instruction.aux]
+            if call_site.callee_item >= 0 {
+                return CodegenResult { ok: false, error: "straight-line emission: user function calls are not supported", object_bytes: "" }
+            }
+            if call_site.argument_count != 1 {
+                return CodegenResult { ok: false, error: "print_int call must have exactly one argument", object_bytes: "" }
+            }
+            let argument_index = call_site.argument_start
+            if argument_index < 0 or argument_index >= len(call_arguments) {
+                return CodegenResult { ok: false, error: "print_int call has invalid argument", object_bytes: "" }
+            }
+            let argument = call_arguments[argument_index]
+            if argument < 0 or argument >= ir.value_count {
+                return CodegenResult { ok: false, error: "print_int call has invalid argument value", object_bytes: "" }
+            }
+            let reg = registers[argument]
+            codegen_emit_print_int_path(code, reg)
+            emitted_print = emitted_print + 1
+        } else if instruction.op == IR_RETURN {
+            // void main: nothing to emit
+        } else {
+            return CodegenResult { ok: false, error: "straight-line emission: unsupported IR op", object_bytes: "" }
+        }
+        inst = inst + 1
+    }
+
+    if emitted_print == 0 {
+        return CodegenResult { ok: false, error: "straight-line emission requires at least one print_int call", object_bytes: "" }
+    }
+
+    // exit(0) stub
+    codegen_emit_instruction(code, codegen_movz(16, 1))
+    codegen_emit_instruction(code, codegen_movz(0, 0))
+    codegen_emit_instruction(code, codegen_svc(0x80))
+
+    let text_bytes = builder_string(code)
+    let text_len = str_len(text_bytes)
+
+    let obj = str_builder()
+    codegen_emit_header(obj)
+    codegen_emit_segment_command(obj, text_len)
+    codegen_emit_symtab_command(obj, text_len)
+    let mut pad_i = builder_len(obj)
+    while pad_i < 0x100 {
+        codegen_emit_str_hex_byte(obj, 0)
+        pad_i = pad_i + 1
+    }
+    builder_write(obj, text_bytes)
+    codegen_emit_symtab(obj)
+    codegen_emit_strtab(obj)
+
+    return CodegenResult { ok: true, error: "", object_bytes: builder_string(obj) }
+}

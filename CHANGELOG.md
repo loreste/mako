@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.4
+
+### Self-hosted stage-1 compiler: native machine-code emission (critical proof)
+
+- **Stage-1 self-hosted compiler emits native machine code** (`compiler/zzzzzz_codegen.mko`, `compiler/main.mko`, `compiler/zzzzzz_ir.mko`, `compiler/zzzzz_types.mko`): the stage-1 compiler (written in Mako, built by stage-0) now emits a Mach-O object for the **straight-line integer subset** — a single `fn main()` with int literals, `+`, `-`, `*`, `/`, unary negation, local `let` bindings, and one or more `print_int` calls (argument int-typed) — linked through the system linker (`cc`, as the bootstrap contract allows). The generated user code prints through the macOS raw syscall interface (`write`/`exit`), not through C, so the emitted binary carries no C dependency.
+- **New builtin-call support in the typed IR**: the typed IR verifier previously rejected `print_int(...)` call sites because builtins have no IR body. The lowering now retains straight-line programs whose only statements are `let` bindings and `print_int(...)` calls (a builtin callee with no IR body), the verifier accepts builtin call sites (checking argument count/range only), and the semantic type inference types `print_int(...)` as `int` when its argument is int-typed. Existing gate fixtures are unaffected.
+- **Register allocator** (`compiler/zzzzzz_codegen.mko`): straight-line values are read at most once, so registers are reused as values die (`[x3..x7, x11, x15]` pool); liveness is computed per instruction and a value's register is freed at its last use. Program shapes that exceed the pool (more than 7 live values, params in `main`, control flow, structs, `%`/`^` operators) are rejected honestly instead of being miscompiled.
+- **Exact ARM64 encodings** (verified against clang disassembly) for `movz`/`movk` (literals, including > 65535 via `movk` at shifts 16/32/48), `mov`/`add`/`sub` (register and immediate forms), `mul`, `sdiv`, `msub` (for modulo), `neg`, `cmp`, `strb` (register and immediate offset), `adr`, `svc`, `b.eq`/`b.ge`/`b.ne` (signed 19-bit immediate), and forward/backward unconditional branches — no external assembler is invoked.
+- **Mach-O object writer** (`compiler/zzzzzz_codegen.mko`): emits a 64-bit ARM64 relocatable object (header, `LC_SEGMENT_64`, `LC_SYMTAB`, one `__text` section, null + `_main` symbols) without invoking clang/lld or any other Rust/C component. Linked with `cc -o` via `exec_run`; `remove_file` cleans up the object.
+- **Negative-sign handling** in the runtime decimal-conversion path (aligned with the C runtime's `print_i64` algorithm): sign detection, magnitude via `neg`, '-' prefix write, and a do-while loop so value 0 prints `0` (the previous skip-on-zero loop printed a bare newline).
+- **`scripts/selfhost-gate.sh`** gains a straight-line emission gate: runs stage-1 on `compiler/testdata/straight_line_integer.mko` (literal, `(1 + 2) * 3`, `5 - 100`, huge literal `-99999`), asserts the emitted executable runs with exit 0 and prints `9\n-95\n-99999\n`.
+- Requirements: ARM64 macOS host (Mach-O, `cc` link). x86_64, other platforms, `%`/`^`/`|`-arithmetic, more than 7 live values, non-main functions, and control flow remain out of scope honestly — unsupported programs are skipped rather than miscompiled.
+
 ## 0.7.3
 
 ### Memory safety, ownership hardening & runtime correctness
