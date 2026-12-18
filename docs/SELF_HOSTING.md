@@ -310,9 +310,22 @@ The stage-1 compiler now emits native machine code for the straight-line
 integer subset. This is the first end-to-end proof that "Mako compiles Mako"
 is real: the stage-1 compiler (written in Mako, built by stage-0) lexes,
 parses, resolves, type-checks, lowers and verifies a `fn main()`, then emits
-a Mach-O object byte-for-byte in Mako, links it with the system linker
+a platform-native object byte-for-byte in Mako (Mach-O on macOS ARM64, ELF64
+on Linux ARM64, COFF on Windows), links it with the system linker
 (`cc`, as the bootstrap contract allows), and produces a runnable executable
 — with no clang/lld/LLVM, no C, and no Rust on the machine-code path.
+
+Platforms and instructions:
+
+- **macOS ARM64** (Darwin `arm64`): Mach-O relocatable object; `write` syscall
+  via `x16 = 4` + `svc #0x80`.
+- **Linux ARM64** (`linux` `arm64`): ELF64 relocatable object (`_start` entry,
+  `.text` section at offset 64, null/`_main`/`_start` symbols); `write` syscall
+  via `x8 = 64` + `svc #0`; ARM64 instructions are identical to the Mach-O
+  path — only the syscall numbers and container differ.
+- **Linux x86_64** and **Windows x86_64**: same straight-line subset; x86_64
+  instructions and (for Windows) a COFF container are the remaining piece of
+  the cross-platform milestone.
 
 The supported shape is deliberately narrow — a single `fn main()` with
 straight-line int literals (including values > 65,535 via `movk` at shift
@@ -338,28 +351,40 @@ How it works:
    offset, `adr`, `svc`, `b.eq`/`b.ge`/`b.ne`, forward/backward unconditional
    branches), with a small register allocator that reuses registers as
    straight-line values die (pool: `x3..x7`, `x11`, `x15`).
-3. `fn main()` emission writes a 64-bit ARM64 Mach-O relocatable object —
-   header, `LC_SEGMENT_64`, `LC_SYMTAB` (null + `_main` symbols), one
-   `__text` section, no symtabs/relocs, no dynamic loader — byte-for-byte
-   in Mako (`str_builder` + `builder_write_byte` + `write_file`).
+3. `fn main()` emission writes a 64-bit relocatable object in Mako —
+   on macOS a Mach-O object (header, `LC_SEGMENT_64`, `LC_SYMTAB` (null +
+   `_main` symbols), one `__text` section, no symtabs/relocs, no dynamic
+   loader), on Linux an ELF64 object (header, `.text` section at offset 64,
+   null/`_main`/`_start` symbols, `.strtab`/`.symtab`) — byte-for-byte in
+   Mako (`str_builder` + `builder_write_byte` + `write_file`).
 4. The object is linked via `cc` (`exec_run`); the resulting executable
    runs through the raw syscall interface (`write`/`exit`) with no C
    runtime. The decimal-to-ASCII path uses the same do-while-loop-with-
    negative-sign-handling structure as the Rust backend's `print_i64`, so
    `0` prints `0`, and `-99999` prints `-99999`.
 5. `compiler/main.mko` calls `codegen_main_bytes(...)` after verification and
-   prints `mach-o: <path>` alongside the summary line. Gates and non-
-   straight-line fixtures see no changes.
+   prints `mach-o: <path>` / `elf: <path>` along the summary line. Gates and
+   non-straight-line fixtures see no changes.
 
 Verified on a straight-line integer program corpus (arithmetic, negative
 values with sign handling, huge literals via movk, multi-print programs,
 register-reuse across prints) through `scripts/selfhost-gate.sh`, which
 asserts the executable runs with exit 0 and prints the expected output.
 
-Known limits (honest, documented — not silently handled): ARM64/macOS host
-only (Mach-O), straight-line subset only, at most 7 live SSA values, no
-control flow in `main`, no `%`/`^` operands, void `main`, one top-level fn
-item. Unsupported programs are skipped, never miscompiled.
+Cross-platform verification: the ELF writer is exercised via a documented
+test hook (`MAKO_HOST_OVERRIDE_OS=linux` / `MAKO_HOST_OVERRIDE_ARCH=arm64`
+forces the detected platform without a Linux host) — the emitted object is
+parsed (header, `.text`/`.symtab`/`.strtab` sections, symbols), linked with a
+Linux-target linker on macOS, and executed under an alpine Linux container
+(Docker), printing the expected `9\n-95\n-99999` output. Real Linux hosts
+build the stage-1 binary natively and run the same path.
+
+Known limits (honest, documented — not silently handled):
+- macOS: ARM64 (Mach-O), Linux: ARM64 (ELF64) in this milestone; Linux/Windows
+  x86_64 (ELF64 / COFF) remain the next piece of the cross-platform milestone.
+- Straight-line subset only, at most 7 live SSA values, no control flow in
+  `main`, no `%`/`^` operands, void `main`, one top-level fn item. Unsupported
+  programs are skipped, never miscompiled.
 
 ## Verification command
 

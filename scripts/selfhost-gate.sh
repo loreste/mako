@@ -399,14 +399,25 @@ if [[ "$format_argument_result" != *":2:30: argument type mismatch: expected int
 fi
 
 # Straight-line integer program emission gate: the stage-1 compiler emits a
-# Mach-O object and links it; the resulting executable must print the expected
-# output through the raw syscall path.
+# platform-native object (Mach-O on macOS, ELF on Linux, COFF on Windows)
+# and links it; the resulting executable must print the expected output
+# through the raw syscall path.
+if [[ "$(uname -s)" == "Linux" ]]; then
+  marker="elf: "
+elif [[ "$(uname -s)" == "Darwin" ]]; then
+  marker="mach-o: "
+elif [[ "$(uname -s)" == "MINGW*" || "$(uname -s)" == "MSYS*" || "$(uname -s)" == "CYGWIN*" ]]; then
+  marker="coff: "
+else
+  echo "selfhost frontend gate: unsupported OS for straight-line emission" >&2
+  exit 1
+fi
 straight_result="$("$stage1" "$repo_dir/compiler/testdata/straight_line_integer.mko")"
-if [[ "$straight_result" != *"mach-o: "* ]]; then
+if [[ "$straight_result" != *"$marker"* ]]; then
   echo "selfhost frontend gate: straight-line emission did not fire" >&2
   exit 1
 fi
-straight_exe="$(echo "$straight_result" | sed -n 's/^mach-o: //p')"
+straight_exe="$(echo "$straight_result" | sed -n "s/^${marker}//p")"
 if [[ -z "$straight_exe" || ! -x "$straight_exe" ]]; then
   echo "selfhost frontend gate: straight-line executable not produced" >&2
   exit 1

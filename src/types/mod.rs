@@ -4234,6 +4234,14 @@ impl TypeChecker {
             Type::Fn(vec![Type::String], Box::new(Type::String)),
         );
         fns.insert(
+            "host_os".into(),
+            Type::Fn(vec![], Box::new(Type::String)),
+        );
+        fns.insert(
+            "host_arch".into(),
+            Type::Fn(vec![], Box::new(Type::String)),
+        );
+        fns.insert(
             "env_set".into(),
             Type::Fn(vec![Type::String, Type::String], Box::new(Type::Int)),
         );

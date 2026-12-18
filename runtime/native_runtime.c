@@ -3834,6 +3834,32 @@ MakoNativeString *mako_native_arg_get_ptr(int64_t i) {
     return mako_native_string_literal_ptr(s, strlen(s));
 }
 
+MakoNativeString *mako_native_host_os_ptr(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    return mako_native_string_literal_ptr("windows", 7);
+#elif defined(__APPLE__)
+    return mako_native_string_literal_ptr("darwin", 6);
+#elif defined(__linux__)
+    return mako_native_string_literal_ptr("linux", 5);
+#elif defined(__wasi__)
+    return mako_native_string_literal_ptr("wasi", 4);
+#else
+    return mako_native_string_literal_ptr("unknown", 7);
+#endif
+}
+
+MakoNativeString *mako_native_host_arch_ptr(void) {
+#if defined(__aarch64__) || defined(__arm64__)
+    return mako_native_string_literal_ptr("arm64", 5);
+#elif defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)
+    return mako_native_string_literal_ptr("x86_64", 6);
+#elif defined(__i386__) || defined(_M_IX86)
+    return mako_native_string_literal_ptr("x86", 3);
+#else
+    return mako_native_string_literal_ptr("unknown", 7);
+#endif
+}
+
 MakoNativeString *mako_native_env_get_ptr(const MakoNativeString *key) {
     const char *k = (key && key->data) ? key->data : "";
     const char *v = getenv(k);
@@ -4140,6 +4166,20 @@ MakoNativeString *mako_native_base64_decode_ptr(const MakoNativeString *s) {
 // Value-ABI aliases for LLVM.
 MakoNativeString mako_native_arg_get(int64_t i) {
     MakoNativeString *p = mako_native_arg_get_ptr(i);
+    MakoNativeString out = *p;
+    free(p);
+    return out;
+}
+
+MakoNativeString mako_native_host_os(void) {
+    MakoNativeString *p = mako_native_host_os_ptr();
+    MakoNativeString out = *p;
+    free(p);
+    return out;
+}
+
+MakoNativeString mako_native_host_arch(void) {
+    MakoNativeString *p = mako_native_host_arch_ptr();
     MakoNativeString out = *p;
     free(p);
     return out;

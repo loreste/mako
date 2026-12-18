@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.5
+
+### Cross-platform straight-line emission: Linux ARM64 (ELF64)
+
+- **`host_os()` / `host_arch()` builtins** (`src/types/mod.rs`, `src/codegen/mod.rs`, `src/native_ir.rs`, `runtime/mako_rt.h`, `runtime/native_runtime.c`): the compiler now knows its host OS and architecture. Implemented for the C and native backends (`windows`/`darwin`/`linux`/`wasi`/`unknown`, `arm64`/`x86_64`/`x86`/`unknown`).
+- **ELF64 object writer** (`compiler/zzzzzz_codegen.mko`): emits a 64-bit ARM64 relocatable object on Linux — header, `.text` section at offset 64, null/`_main`/`_start` symbols, `.strtab`/`.symtab` — byte-for-byte in Mako (`str_builder` + `builder_write_byte` + `write_file`), without invoking clang/lld/LLVM.
+- **Platform-aware syscall emission**: the print/exit paths use macOS ARM64 (`x16 = 4` + `svc #0x80`) or Linux ARM64 (`x8 = 64` + `svc #0`, `x8 = 93` exit) depending on the detected platform; the ARM64 instruction encodings are identical across platforms.
+- **`compiler/main.mko`** dispatches on the detected platform: Mach-O on macOS, ELF64 on Linux, and prints `mach-o: <path>` / `elf: <path>`. Unsupported platforms (e.g. Linux x86_64, Windows) are rejected honestly.
+- **`scripts/selfhost-gate.sh`** detects the host OS and requires the matching marker (`mach-o:` / `elf:`) from the straight-line emission gate.
+- **Test hook**: `MAKO_HOST_OVERRIDE_OS=linux` / `MAKO_HOST_OVERRIDE_ARCH=arm64` forces the detected platform for local emission verification without a Linux host. Unset by default; real hosts are unaffected. The emitted ELF object was verified on macOS by parsing the header/sections/symbols, linking with an aarch64-target linker, and executing under an alpine Linux container (Docker), printing the expected `9\n-95\n-99999` output.
+- Linux x86_64 and Windows x86_64 (ELF64 / COFF) remain the next milestone — the x86_64 instruction set and the COFF writer are not implemented yet, so those platforms are rejected honestly.
+- Requirements: macOS ARM64 (Mach-O) and Linux ARM64 (ELF64) hosts; `cc` link; unsupported platforms are skipped, never miscompiled.
+
 ## 0.7.4
 
 ### Self-hosted stage-1 compiler: native machine-code emission (critical proof)

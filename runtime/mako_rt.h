@@ -11250,6 +11250,32 @@ static inline char *mako_env_cstr(MakoString s) {
     return d;
 }
 
+static inline MakoString mako_host_os(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    return mako_str_from_cstr("windows");
+#elif defined(__APPLE__)
+    return mako_str_from_cstr("darwin");
+#elif defined(__linux__)
+    return mako_str_from_cstr("linux");
+#elif defined(__wasi__)
+    return mako_str_from_cstr("wasi");
+#else
+    return mako_str_from_cstr("unknown");
+#endif
+}
+
+static inline MakoString mako_host_arch(void) {
+#if defined(__aarch64__) || defined(__arm64__)
+    return mako_str_from_cstr("arm64");
+#elif defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)
+    return mako_str_from_cstr("x86_64");
+#elif defined(__i386__) || defined(_M_IX86)
+    return mako_str_from_cstr("x86");
+#else
+    return mako_str_from_cstr("unknown");
+#endif
+}
+
 static inline MakoString mako_env_get(MakoString key) {
     char *k = mako_env_cstr(key);
     if (!k) return mako_str_from_cstr("");

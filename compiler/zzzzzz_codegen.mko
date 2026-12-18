@@ -19,6 +19,26 @@ const MAKO_O_FILE_TYPE_OBJECT = 1
 const MAKO_O_LC_SEGMENT_64 = 0x19
 const MAKO_O_LC_SYMTAB = 0x2
 
+const PLATFORM_DARWIN = 1
+const PLATFORM_LINUX = 2
+const PLATFORM_LINUX_X64 = 4
+const PLATFORM_WINDOWS = 3
+// ELF constants
+const ELF_MAGIC = 0x7f454c46
+const ELF_CLASS_64 = 2
+const ELF_DATA_LE = 1
+const ELF_VERSION = 1
+const ELF_OSABI_SYSV = 0
+const ELF_TYPE_RELOC = 1
+const ELF_MACHINE_X86_64 = 62
+const ELF_MACHINE_AARCH64 = 183
+const ELF_SHF_ALLOC = 0x2
+const ELF_SHF_EXECINSTR = 0x4
+const ELF_SHF_ALLOC_EXECINSTR = ELF_SHF_ALLOC | ELF_SHF_EXECINSTR
+const ELF_SHT_PROGBITS = 1
+const ELF_SHT_STRTAB = 3
+const ELF_SHT_SYMTAB = 2
+
 struct CodegenResult {
     ok: bool
     error: string
@@ -89,7 +109,34 @@ fn codegen_emit_instruction(sb: StrBuilder, instruction: int) -> int {
 // Emit the print_int runtime path. Input: integer in `value_reg` (x3..x11).
 // The path computes the decimal digits into a 32-byte stack buffer and
 // writes them through the write syscall, leaving the exit (0) for the caller.
-fn codegen_emit_print_int_path(sb: StrBuilder, value_reg: int) -> int {
+// Emit the write syscall appropriate for the platform. The syscall number
+// is read from a register on Linux ARM64 (x8) and on macOS ARM64 (x16); the
+// svc instruction differs too (svc #0 on Linux, svc #0x80 on macOS).
+fn codegen_emit_write_syscall(sb: StrBuilder, platform: int) -> int {
+    if platform == PLATFORM_DARWIN {
+        codegen_emit_instruction(sb, codegen_movz(16, 4))
+        codegen_emit_instruction(sb, codegen_svc(0x80))
+    } else {
+        codegen_emit_instruction(sb, codegen_movz(8, 64))
+        codegen_emit_instruction(sb, codegen_svc(0))
+    }
+    return 0
+}
+
+fn codegen_emit_exit_syscall(sb: StrBuilder, platform: int) -> int {
+    if platform == PLATFORM_DARWIN {
+        codegen_emit_instruction(sb, codegen_movz(16, 1))
+        codegen_emit_instruction(sb, codegen_movz(0, 0))
+        codegen_emit_instruction(sb, codegen_svc(0x80))
+    } else {
+        codegen_emit_instruction(sb, codegen_movz(8, 93))
+        codegen_emit_instruction(sb, codegen_movz(0, 0))
+        codegen_emit_instruction(sb, codegen_svc(0))
+    }
+    return 0
+}
+
+fn codegen_emit_print_int_path(sb: StrBuilder, value_reg: int, platform: int) -> int {
     // mov x8, value
     codegen_emit_instruction(sb, codegen_mov_reg(8, value_reg))
     // sub sp, sp, #32
@@ -160,10 +207,8 @@ fn codegen_emit_print_int_path(sb: StrBuilder, value_reg: int) -> int {
     codegen_emit_instruction(sb, codegen_movz(0, 1))
     // mov x2, x13 (length)
     codegen_emit_instruction(sb, codegen_mov_reg(2, 13))
-    // mov x16, #4 (write syscall)
-    codegen_emit_instruction(sb, codegen_movz(16, 4))
-    // svc #0x80
-    codegen_emit_instruction(sb, codegen_svc(0x80))
+    // write syscall
+    codegen_emit_write_syscall(sb, platform)
     return 0
 }
 
@@ -266,7 +311,95 @@ fn codegen_emit_strtab(sb: StrBuilder) -> int {
     return 0
 }
 
-fn codegen_main_bytes(source: string, tokens: []Token, items: []TopItem, ir: TypedIr) -> CodegenResult {
+fn codegen_emit_elf_header(sb: StrBuilder, shoff: int, machine: int, shnum: int) -> int {
+    // magic
+    codegen_emit_str_hex_byte(sb, 0x7f)
+    builder_write(sb, "ELF")
+    codegen_emit_str_hex_byte(sb, 2)   // ELFCLASS64
+    codegen_emit_str_hex_byte(sb, 1)   // ELFDATA2LSB
+    codegen_emit_str_hex_byte(sb, 1)   // EV_CURRENT
+    codegen_emit_str_hex_byte(sb, 0)   // ELF_OSABI_SYSV
+    let mut i = 0
+    while i < 8 {
+        codegen_emit_str_hex_byte(sb, 0)
+        i = i + 1
+    }
+    // type, machine, version, entry, phoff, shoff, flags, ehsize, shentsize, shnum, shstrndx
+    codegen_emit_u16(sb, ELF_TYPE_RELOC)
+    codegen_emit_u16(sb, machine)
+    codegen_emit_u32(sb, ELF_VERSION)
+    codegen_emit_u64(sb, 0)
+    codegen_emit_u64(sb, 0)
+    codegen_emit_u64(sb, shoff)
+    codegen_emit_u32(sb, 0)
+    codegen_emit_u16(sb, 64)
+    codegen_emit_u16(sb, 0)
+    codegen_emit_u16(sb, 0)
+    codegen_emit_u16(sb, 64)
+    codegen_emit_u16(sb, shnum)
+    codegen_emit_u16(sb, 1)
+    return 0
+}
+
+fn codegen_emit_elf_section_header(sb: StrBuilder, name: int, s_type: int, flags: int, addr: int, offset: int, size: int, link: int, info: int, align: int, entsize: int) -> int {
+    codegen_emit_u32(sb, name)
+    codegen_emit_u32(sb, s_type)
+    codegen_emit_u64(sb, flags)
+    codegen_emit_u64(sb, addr)
+    codegen_emit_u64(sb, offset)
+    codegen_emit_u64(sb, size)
+    codegen_emit_u32(sb, link)
+    codegen_emit_u32(sb, info)
+    codegen_emit_u64(sb, align)
+    codegen_emit_u64(sb, entsize)
+    return 0
+}
+
+fn codegen_emit_elf_symtab(sb: StrBuilder) -> int {
+    // null symbol (24 bytes)
+    codegen_emit_u32(sb, 0)
+    codegen_emit_str_hex_byte(sb, 0)
+    codegen_emit_str_hex_byte(sb, 0)
+    codegen_emit_u16(sb, 0)
+    codegen_emit_u64(sb, 0)
+    codegen_emit_u64(sb, 0)
+    // _main: st_name=7 ("_main"), st_info=0x10 (GLOBAL), st_other=0,
+    // st_shndx=2 (.text), st_value=0, st_size=0
+    codegen_emit_u32(sb, 7)
+    codegen_emit_str_hex_byte(sb, 0x10)
+    codegen_emit_str_hex_byte(sb, 0)
+    codegen_emit_u16(sb, 2)
+    codegen_emit_u64(sb, 0)
+    codegen_emit_u64(sb, 0)
+    // _start: st_name=13 ("_start"), st_info=0x10 (GLOBAL), st_other=0,
+    // st_shndx=2 (.text), st_value=0, st_size=0
+    codegen_emit_u32(sb, 13)
+    codegen_emit_str_hex_byte(sb, 0x10)
+    codegen_emit_str_hex_byte(sb, 0)
+    codegen_emit_u16(sb, 2)
+    codegen_emit_u64(sb, 0)
+    codegen_emit_u64(sb, 0)
+    return 0
+}
+
+fn codegen_emit_elf_strtab(sb: StrBuilder) -> int {
+    builder_write_byte(sb, byte(0))
+    builder_write(sb, ".text")
+    builder_write_byte(sb, byte(0))
+    builder_write(sb, "_main")
+    builder_write_byte(sb, byte(0))
+    builder_write(sb, "_start")
+    builder_write_byte(sb, byte(0))
+    builder_write(sb, ".strtab")
+    builder_write_byte(sb, byte(0))
+    builder_write(sb, ".symtab")
+    builder_write_byte(sb, byte(0))
+    return 0
+}
+
+// Shared: lex/parse/verify main for the straight-line subset and emit
+// the ARM64 instruction stream (the exit stub is emitted by the caller).
+fn codegen_emit_main_code(source: string, tokens: []Token, items: []TopItem, ir: TypedIr, platform: int) -> CodegenResult {
     // locate main
     let mut main_item = -1
     let mut i = 0
@@ -308,13 +441,8 @@ fn codegen_main_bytes(source: string, tokens: []Token, items: []TopItem, ir: Typ
     let call_sites = ir.call_sites
     let call_arguments = ir.call_arguments
 
-    // Register allocation: straight-line values are read at most once, so
-    // registers can be reused as values die. Compute the last-use position of
-    // each value, then assign pool registers in definition order, reusing any
-    // register whose previous owner has already died.
+    // Register allocation: SSA value -> registers
     let ssa_reg_pool = [3, 4, 5, 6, 7, 11, 15]
-
-    // last-use position (instruction index) for each SSA value
     let mut last_use = make([]int, ir.value_count, ir.value_count)
     let mut u_i = 0
     while u_i < ir.value_count { last_use[u_i] = -1; u_i = u_i + 1 }
@@ -340,8 +468,6 @@ fn codegen_main_bytes(source: string, tokens: []Token, items: []TopItem, ir: Typ
         }
         inst_def = inst_def + 1
     }
-
-    // definition instruction for each SSA value
     let mut def_inst = make([]int, ir.value_count, ir.value_count)
     let mut v_i = 0
     while v_i < ir.value_count { def_inst[v_i] = -1; v_i = v_i + 1 }
@@ -353,12 +479,10 @@ fn codegen_main_bytes(source: string, tokens: []Token, items: []TopItem, ir: Typ
         }
         inst_def = inst_def + 1
     }
-
     let mut registers = make([]int, ir.value_count, ir.value_count)
     let mut v2 = 0
     while v2 < ir.value_count {
         if last_use[v2] < 0 {
-            // unused value: no register needed
             registers[v2] = 0
         } else {
             let def_position = def_inst[v2]
@@ -392,7 +516,6 @@ fn codegen_main_bytes(source: string, tokens: []Token, items: []TopItem, ir: Typ
 
     let mut code = str_builder()
     let mut emitted_print = 0
-
     let mut inst = block.instruction_start
     while inst < block_end {
         let instruction = instructions[inst]
@@ -463,7 +586,7 @@ fn codegen_main_bytes(source: string, tokens: []Token, items: []TopItem, ir: Typ
                 return CodegenResult { ok: false, error: "print_int call has invalid argument value", object_bytes: "" }
             }
             let reg = registers[argument]
-            codegen_emit_print_int_path(code, reg)
+            codegen_emit_print_int_path(code, reg, platform)
             emitted_print = emitted_print + 1
         } else if instruction.op == IR_RETURN {
             // void main: nothing to emit
@@ -477,12 +600,104 @@ fn codegen_main_bytes(source: string, tokens: []Token, items: []TopItem, ir: Typ
         return CodegenResult { ok: false, error: "straight-line emission requires at least one print_int call", object_bytes: "" }
     }
 
-    // exit(0) stub
-    codegen_emit_instruction(code, codegen_movz(16, 1))
-    codegen_emit_instruction(code, codegen_movz(0, 0))
-    codegen_emit_instruction(code, codegen_svc(0x80))
-
+    codegen_emit_exit_syscall(code, platform)
     let text_bytes = builder_string(code)
+    return CodegenResult { ok: true, error: "", object_bytes: text_bytes }
+}
+
+fn codegen_elf_main_bytes(source: string, tokens: []Token, items: []TopItem, ir: TypedIr, platform: int) -> CodegenResult {
+    let codegen = codegen_emit_main_code(source, tokens, items, ir, platform)
+    if not codegen.ok { return codegen }
+    let text_bytes = codegen.object_bytes
+    let text_len = str_len(text_bytes)
+
+    // ELF layout:
+    //   header (64 bytes) at 0
+    //   .text content at 64
+    //   .symtab at 64 + text_len (padded to 8 bytes)
+    //   .strtab at sym_offset + 48
+    //   section headers at end (padded to 8 bytes)
+    let mut sym_offset = 64 + text_len
+    let mut pad_needed = sym_offset % 8
+    if pad_needed > 0 { sym_offset = sym_offset + (8 - pad_needed) }
+    let str_offset = sym_offset + 72
+    let str_len = 36
+    let mut section_headers_offset = str_offset + str_len
+    let mut sh_pad = section_headers_offset % 8
+    if sh_pad > 0 { section_headers_offset = section_headers_offset + (8 - sh_pad) }
+    let shnum = 4
+
+    let obj = str_builder()
+    codegen_emit_elf_header(obj, section_headers_offset, ELF_MACHINE_AARCH64, shnum)
+    // .text: pad header area to 64 bytes then emit text
+    let mut pad_i = builder_len(obj)
+    while pad_i < 64 {
+        codegen_emit_str_hex_byte(obj, 0)
+        pad_i = pad_i + 1
+    }
+    builder_write(obj, text_bytes)
+    // pad .text to symtab alignment
+    let mut pad_len = builder_len(obj)
+    while pad_len < sym_offset {
+        codegen_emit_str_hex_byte(obj, 0)
+        pad_len = pad_len + 1
+    }
+    // .symtab (48 bytes)
+    codegen_emit_elf_symtab(obj)
+    // .strtab (29 bytes)
+    codegen_emit_elf_strtab(obj)
+    // pad strtab to section-header alignment
+    let mut sh_pad_len = builder_len(obj)
+    while sh_pad_len < section_headers_offset {
+        codegen_emit_str_hex_byte(obj, 0)
+        sh_pad_len = sh_pad_len + 1
+    }
+    // section headers
+    // sec 0: null
+    codegen_emit_elf_section_header(obj, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    // sec 1: .strtab
+    codegen_emit_elf_section_header(obj, 20, ELF_SHT_STRTAB, 0, 0, str_offset, str_len, 0, 0, 1, 0)
+    // sec 2: .text
+    codegen_emit_elf_section_header(obj, 1, ELF_SHT_PROGBITS, ELF_SHF_ALLOC_EXECINSTR, 0, 64, text_len, 0, 0, 4, 0)
+    // sec 3: .symtab
+    codegen_emit_elf_section_header(obj, 28, ELF_SHT_SYMTAB, 0, 0, sym_offset, 72, 1, 1, 8, 24)
+
+    return CodegenResult { ok: true, error: "", object_bytes: builder_string(obj) }
+}
+
+// Testing hook: force the detected platform for local emission verification
+// without a Linux/Windows machine. Unset by default (real detection via
+// host_os()/host_arch()); override is used only by the cross-platform
+// self-hosting verification workflow and is never set by normal use.
+fn codegen_host_platform() -> int {
+    let override_os = env_get("MAKO_HOST_OVERRIDE_OS")
+    let override_arch = env_get("MAKO_HOST_OVERRIDE_ARCH")
+    let mut os = host_os()
+    let mut arch = host_arch()
+    if override_os != "" { os = override_os }
+    if override_arch != "" { arch = override_arch }
+    if os == "darwin" and arch == "arm64" { return PLATFORM_DARWIN }
+    if os == "linux" and arch == "arm64" { return PLATFORM_LINUX }
+    if os == "linux" and arch == "x86_64" { return PLATFORM_LINUX_X64 }
+    if os == "windows" and arch == "x86_64" { return PLATFORM_WINDOWS }
+    return 0
+}
+
+fn codegen_main_bytes(source: string, tokens: []Token, items: []TopItem, ir: TypedIr) -> CodegenResult {
+    let platform = codegen_host_platform()
+    if platform == 0 {
+        return CodegenResult { ok: false, error: "unsupported host platform", object_bytes: "" }
+    }
+    if platform == PLATFORM_LINUX or platform == PLATFORM_LINUX_X64 {
+        return codegen_elf_main_bytes(source, tokens, items, ir, platform)
+    }
+    if platform != PLATFORM_DARWIN {
+        return CodegenResult { ok: false, error: "straight-line emission: unsupported platform", object_bytes: "" }
+    }
+
+    let codegen = codegen_emit_main_code(source, tokens, items, ir, platform)
+    if not codegen.ok { return codegen }
+    let text_bytes = codegen.object_bytes
     let text_len = str_len(text_bytes)
 
     let obj = str_builder()

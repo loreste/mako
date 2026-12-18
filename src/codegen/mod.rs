@@ -25046,6 +25046,16 @@ impl Codegen {
                             self.line(&format!("MakoString {tmp} = mako_env_get({k});"));
                             return ("MakoString".into(), tmp);
                         }
+                        "host_os" => {
+                            let tmp = self.fresh("ho");
+                            self.line(&format!("MakoString {tmp} = mako_host_os();"));
+                            return ("MakoString".into(), tmp);
+                        }
+                        "host_arch" => {
+                            let tmp = self.fresh("ha");
+                            self.line(&format!("MakoString {tmp} = mako_host_arch();"));
+                            return ("MakoString".into(), tmp);
+                        }
                         "env_set" => {
                             let k = self.emit_str_arg(&args[0]);
                             let v = self.emit_str_arg(&args[1]);

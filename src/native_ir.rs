@@ -10319,6 +10319,26 @@ impl<'a> FunctionLowerer<'a> {
                     }
                     return Ok((out, Type::I64, false));
                 }
+                if function == "host_os" && args.len() == 0 {
+                    let out = self.value();
+                    self.emit(Inst::Call {
+                        out: Some(out),
+                        function: "mako_native_host_os_ptr".into(),
+                        args: vec![],
+                        ret: Some(Type::Str),
+                    });
+                    return Ok((out, Type::Str, true));
+                }
+                if function == "host_arch" && args.len() == 0 {
+                    let out = self.value();
+                    self.emit(Inst::Call {
+                        out: Some(out),
+                        function: "mako_native_host_arch_ptr".into(),
+                        args: vec![],
+                        ret: Some(Type::Str),
+                    });
+                    return Ok((out, Type::Str, true));
+                }
                 if function == "env_get" && args.len() == 1 {
                     let (v, ty, owned) = self.lower_expr(&args[0])?;
                     if ty != Type::Str {
