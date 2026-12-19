@@ -11,7 +11,7 @@ no VM, nothing extra to install next to them at runtime.
 > backward-compatible alias, and the `.mko` file extension is unchanged —
 > existing code requires zero modifications.
 
-**Status: alpha (v0.7.3).** It works, it compiles real programs, people have
+**Status: alpha (v0.7.6).** It works, it compiles real programs, people have
 built things with it. It is not stable. APIs will change, features are missing,
 and there are bugs. If that's fine with you, read on.
 
@@ -191,6 +191,19 @@ message inspection, site history, reports, alerts, and traffic metrics.
 - Package security model is not independently audited
 
 [STATUS.md](docs/STATUS.md) has the full honest list.
+
+## New in 0.7.6
+
+**Self-hosting — native machine-code emission (critical proof + cross-platform):**
+
+- **Stage-1 compiler emits native code** (`compiler/zzzzzz_codegen.mko`): the self-hosted compiler (written in Mako, built by stage-0) now emits a platform-native object byte-for-byte in Mako for the straight-line integer subset — a single `fn main()` with int literals, `+`, `-`, `*`, `/`, unary negation, `let` bindings and one or more `print_int` calls — linked via the system linker and running through the raw syscall interface (`write`/`exit`), no C runtime.
+- **macOS ARM64** (Mach-O, `cc` link): registers as x3..x7, x11, x15; ARM64 instruction encodings verified against clang disassembly.
+- **Linux ARM64** (ELF64): `_start` entry, `.text` at offset 64, null/`_main`/`_start` symbols; `write`/`exit` via `x8 = 64`/`x8 = 93` + `svc #0`.
+- **Linux x86_64** (ELF64, machine type `62`): `mov`/`imul`/`div` via `movabs` for values > 2^31, `neg`, `jns`/`jne`, registers `rbx`/`r10`–`r15`, register-indexed buffer store.
+- **Cross-platform test hook**: `MAKO_HOST_OVERRIDE_OS=linux` / `MAKO_HOST_OVERRIDE_ARCH=arm64` (or `x86_64`) forces the detected platform for local emission verification without a Linux host; unsupported platforms (Windows COFF) are rejected honestly.
+- **`host_os()` / `host_arch()` builtins**: the compiler knows its host OS and architecture on both the C and native backends.
+- **`scripts/selfhost-gate.sh`** gains a straight-line emission gate: the emitted executable must run with exit 0 and print `9\n-95\n-99999`.
+- **`scripts/selfhost-gate.sh` runs on the macOS CI gate** and locally on Linux hosts; the straight-line fixture prints `9\n-95\n-99999` through the raw syscall path with no C dependency.
 
 ## New in 0.7.3
 

@@ -1,4 +1,4 @@
-# Makori builds (v0.6.38)
+# Makori builds (v0.7.6)
 
 **Versioning:** [VERSIONING.md](VERSIONING.md) — ship small patches often.
 
