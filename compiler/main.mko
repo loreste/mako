@@ -154,7 +154,11 @@ fn main() {
         if env_get("MAKO_HOST_OVERRIDE_OS") != "" {
             let obj_path_override = temp_file("mako-selfhost")
             write_file(obj_path_override, codegen.object_bytes)
-            print("elf: " + obj_path_override)
+            let mut override_marker = "mach-o: "
+            let override_platform = codegen_host_platform()
+            if override_platform == 2 or override_platform == 4 { override_marker = "elf: " }
+            if override_platform == 3 { override_marker = "coff: " }
+            print(override_marker + obj_path_override)
             return
         }
         let obj_path = temp_file("mako-selfhost")

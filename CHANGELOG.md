@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.6
+
+### Cross-platform straight-line emission: Linux x86_64 (ELF64)
+
+- **x86_64 instruction emission** (`compiler/zzzzzz_codegen.mko`): the stage-1 compiler now emits x86_64 machine code for the straight-line integer subset — `mov`/`imul`/`div` register and immediate forms (including `movabs` for values > 2^31), `neg`, `jns`/`jne` (forward `jns` after `neg`, backward loop-back), and the print/exit paths — verified against clang disassembly. The print path keeps the buffer index in `r9` and the length in a register (no memory-slot decrements), using x86_64's register-indexed `mov b/dpl`-style store (`movdl (%rsp, %r9)`) and avoiding `inc`/`dec` on memory operands that crash under the qemu-user emulation in alpine Docker.
+- **x86_64 ELF64 writer**: the Linux ELF64 backend now selects the x86_64 machine type (`e_machine = 62`) on Linux x86_64 hosts alongside the ARM64 type (`e_machine = 183`); the object format (header, `.text` at offset 64, `.symtab`/`.strtab`) is identical for both.
+- **Host detection**: `codegen_host_platform()` recognizes Linux x86_64 (`linux` + `x86_64`) and Windows x86_64 (`windows` + `x86_64`) hosts; Windows x86_64 is still honestly rejected because the COFF container is not implemented, while Linux x86_64 emits a Linux `elf: <path>` marker through the real link path.
+- **`codegen_emit_main_code` dispatch**: one code path now selects the SSA register pool, the instruction emission, the print path and the exit syscall by platform (`x64_emit_*` helpers vs the AArch64 `codegen_*` helpers), avoiding a per-platform rewrite of the straight-line emission.
+- **Test hook extended**: `MAKO_HOST_OVERRIDE_OS=linux` / `MAKO_HOST_OVERRIDE_ARCH=x86_64` forces the x86_64 ELF emission without a Linux x86_64 host. The emitted object was verified on macOS by parsing header/sections/symbols, linking with a Linux-target linker (`ld.lld`), and executing under an alpine Linux container (`--platform linux/amd64`, qemu-user emulation), printing the expected `9\n-95\n-99999` output with exit code 0 — plus edge cases (`0`, `1`, `-1`, `90000000`, `7500000000`, `-8999999999`, values > 2^31).
+- Requirements: Linux x86_64 hosts (ELF64, `cc` link); macOS hosts can still verify x86_64 emission via the test hook. Windows x86_64 (COFF) remains the next piece — x86_64 instructions are implemented but the COFF container is not yet emitted.
+
 ## 0.7.5
 
 ### Cross-platform straight-line emission: Linux ARM64 (ELF64)
@@ -7,11 +18,11 @@
 - **`host_os()` / `host_arch()` builtins** (`src/types/mod.rs`, `src/codegen/mod.rs`, `src/native_ir.rs`, `runtime/mako_rt.h`, `runtime/native_runtime.c`): the compiler now knows its host OS and architecture. Implemented for the C and native backends (`windows`/`darwin`/`linux`/`wasi`/`unknown`, `arm64`/`x86_64`/`x86`/`unknown`).
 - **ELF64 object writer** (`compiler/zzzzzz_codegen.mko`): emits a 64-bit ARM64 relocatable object on Linux — header, `.text` section at offset 64, null/`_main`/`_start` symbols, `.strtab`/`.symtab` — byte-for-byte in Mako (`str_builder` + `builder_write_byte` + `write_file`), without invoking clang/lld/LLVM.
 - **Platform-aware syscall emission**: the print/exit paths use macOS ARM64 (`x16 = 4` + `svc #0x80`) or Linux ARM64 (`x8 = 64` + `svc #0`, `x8 = 93` exit) depending on the detected platform; the ARM64 instruction encodings are identical across platforms.
-- **`compiler/main.mko`** dispatches on the detected platform: Mach-O on macOS, ELF64 on Linux, and prints `mach-o: <path>` / `elf: <path>`. Unsupported platforms (e.g. Linux x86_64, Windows) are rejected honestly.
+- **`compiler/main.mko`** dispatches on the detected platform: Mach-O on macOS, ELF64 on Linux, and prints `mach-o: <path>` / `elf: <path>`. Unsupported platforms (e.g. Windows) are rejected honestly. (Linux x86_64 was added in the next milestone at 0.7.6; the machine-type selection and the COFF container remain platform-specific.)
 - **`scripts/selfhost-gate.sh`** detects the host OS and requires the matching marker (`mach-o:` / `elf:`) from the straight-line emission gate.
-- **Test hook**: `MAKO_HOST_OVERRIDE_OS=linux` / `MAKO_HOST_OVERRIDE_ARCH=arm64` forces the detected platform for local emission verification without a Linux host. Unset by default; real hosts are unaffected. The emitted ELF object was verified on macOS by parsing the header/sections/symbols, linking with an aarch64-target linker, and executing under an alpine Linux container (Docker), printing the expected `9\n-95\n-99999` output.
-- Linux x86_64 and Windows x86_64 (ELF64 / COFF) remain the next milestone — the x86_64 instruction set and the COFF writer are not implemented yet, so those platforms are rejected honestly.
-- Requirements: macOS ARM64 (Mach-O) and Linux ARM64 (ELF64) hosts; `cc` link; unsupported platforms are skipped, never miscompiled.
+- **Test hook**: `MAKO_HOST_OVERRIDE_OS=linux` / `MAKO_HOST_OVERRIDE_ARCH=arm64` (and `=x86_64`) forces the detected platform for local emission verification without a Linux host. Unset by default; real hosts are unaffected. The emitted ELF objects were verified on macOS by parsing the header/sections/symbols, linking with a Linux-target linker, and executing under an alpine Linux container (Docker), printing the expected `9\n-95\n-99999` output.
+- Windows x86_64 (COFF) remains the next milestone — the COFF writer is not implemented yet, so that platform is rejected honestly. (Linux x86_64 was added at 0.7.6.)
+- Requirements: macOS ARM64 (Mach-O) and Linux (ARM64, x86_64) hosts; `cc` link; unsupported platforms are skipped, never miscompiled.
 
 ## 0.7.4
 

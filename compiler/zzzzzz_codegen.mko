@@ -106,6 +106,191 @@ fn codegen_emit_instruction(sb: StrBuilder, instruction: int) -> int {
     return codegen_emit_le(sb, instruction, 4)
 }
 
+// ------------------------------------------------------------------
+// x86_64 instruction encodings for the straight-line subset.
+// All patterns verified against clang -target x86_64-unknown-linux-gnu.
+// ------------------------------------------------------------------
+fn x64_emit_bytes(sb: StrBuilder, bytes: []int) -> int {
+    let mut i = 0
+    while i < len(bytes) {
+        builder_write_byte(sb, byte(bytes[i]))
+        i = i + 1
+    }
+    return 0
+}
+
+fn x64_rex_w(src: int, dst: int) -> int {
+    let mut base = 0x48
+    if src >= 8 { base = base | 0x04 }
+    if dst >= 8 { base = base | 0x01 }
+    return base
+}
+
+// mov rN, imm32 — value < 2^31
+fn x64_emit_mov_imm32(sb: StrBuilder, reg: int, value: int) -> int {
+    let mut rex = 0x48
+    if reg >= 8 { rex = rex | 0x01 }
+    let modrm = 0xC0 | (reg & 7)
+    x64_emit_bytes(sb, [rex, 0xC7, modrm, value % 256, (value / 256) % 256, (value / 65536) % 256, (value / 16777216) % 256])
+    return 0
+}
+
+// movabs rN, imm64 — for values >= 2^31
+fn x64_emit_mov_abs(sb: StrBuilder, reg: int, value: int) -> int {
+    let mut rex = 0x48
+    if reg >= 8 { rex = rex | 0x01 }
+    let opcode = 0xB8 + (reg & 7)
+    let mut bytes = [rex, opcode]
+    let mut v = value
+    let mut i = 0
+    while i < 8 {
+        bytes = append(bytes, v % 256)
+        v = v / 256
+        i = i + 1
+    }
+    x64_emit_bytes(sb, bytes)
+    return 0
+}
+
+// mov dst, src
+fn x64_emit_mov_reg(sb: StrBuilder, dst: int, src: int) -> int {
+    let rex = x64_rex_w(src, dst)
+    let modrm = 0xC0 | ((src & 7) << 3) | (dst & 7)
+    x64_emit_bytes(sb, [rex, 0x89, modrm])
+    return 0
+}
+
+// add dst, src
+fn x64_emit_add_reg(sb: StrBuilder, dst: int, src: int) -> int {
+    let rex = x64_rex_w(src, dst)
+    let modrm = 0xC0 | ((src & 7) << 3) | (dst & 7)
+    x64_emit_bytes(sb, [rex, 0x01, modrm])
+    return 0
+}
+
+// sub dst, src
+fn x64_emit_sub_reg(sb: StrBuilder, dst: int, src: int) -> int {
+    let rex = x64_rex_w(src, dst)
+    let modrm = 0xC0 | ((src & 7) << 3) | (dst & 7)
+    x64_emit_bytes(sb, [rex, 0x29, modrm])
+    return 0
+}
+
+// imul dst, src
+fn x64_emit_mul_reg(sb: StrBuilder, dst: int, src: int) -> int {
+    let mut rex = 0x48
+    if dst >= 8 { rex = rex | 0x04 }
+    if src >= 8 { rex = rex | 0x01 }
+    let modrm = 0xC0 | ((dst & 7) << 3) | (src & 7)
+    x64_emit_bytes(sb, [rex, 0x0F, 0xAF, modrm])
+    return 0
+}
+
+// neg dst
+fn x64_emit_neg_reg(sb: StrBuilder, dst: int) -> int {
+    let mut rex = 0x48
+    if dst >= 8 { rex = rex | 0x01 }
+    let modrm = 0xD8 | (dst & 7)
+    x64_emit_bytes(sb, [rex, 0xF7, modrm])
+    return 0
+}
+
+// signed division: dst = left / right (signed)
+// Emits: mov rax, left; cqo; idiv right; mov dst, rax
+fn x64_emit_sdiv_reg(sb: StrBuilder, dst: int, left: int, right: int) -> int {
+    x64_emit_mov_reg(sb, 0, left)
+    x64_emit_bytes(sb, [0x48, 0x99])
+    let mut rex = 0x48
+    if right >= 8 { rex = rex | 0x01 }
+    x64_emit_bytes(sb, [rex, 0xF7, 0xF8 | (right & 7)])
+    x64_emit_mov_reg(sb, dst, 0)
+    return 0
+}
+
+fn x64_emit_jns(sb: StrBuilder, offset: int) -> int {
+    x64_emit_bytes(sb, [0x79, offset % 256])
+    return 0
+}
+
+fn x64_emit_jne(sb: StrBuilder, offset: int) -> int {
+    x64_emit_bytes(sb, [0x75, offset % 256])
+    return 0
+}
+
+fn x64_emit_print_int_path(sb: StrBuilder, value_reg: int) -> int {
+    // rax = value (SSA register)
+    x64_emit_mov_reg(sb, 0, value_reg)
+    // sub rsp, 48 (32-byte buffer + reserved slots)
+    x64_emit_bytes(sb, [0x48, 0x83, 0xEC, 0x30])
+    // mov byte [rsp+31], 0x0a (newline)
+    x64_emit_bytes(sb, [0xC6, 0x44, 0x24, 0x1F, 0x0A])
+    // mov qword [rsp+40], rax (preserved value)
+    x64_emit_bytes(sb, [0x48, 0x89, 0x44, 0x24, 0x28])
+    // mov r9, 31 (buffer index: newline at rsp+31, digits below)
+    x64_emit_bytes(sb, [0x49, 0xC7, 0xC1, 0x1F, 0x00, 0x00, 0x00])
+    // mov rcx, 10 (divisor)
+    x64_emit_bytes(sb, [0x48, 0xC7, 0xC1, 0x0A, 0x00, 0x00, 0x00])
+    // test rax, rax
+    x64_emit_bytes(sb, [0x48, 0x85, 0xC0])
+    // jns skip_neg (skip neg rax)
+    x64_emit_jns(sb, 3)
+    // neg rax (magnitude)
+    x64_emit_bytes(sb, [0x48, 0xF7, 0xD8])
+    // loop:
+    let loop_start = builder_len(sb)
+    // mov rdx, 0
+    x64_emit_bytes(sb, [0x48, 0xC7, 0xC2, 0x00, 0x00, 0x00, 0x00])
+    // div rcx
+    x64_emit_bytes(sb, [0x48, 0xF7, 0xF1])
+    // add rdx, 48 (digit = remainder + '0')
+    x64_emit_bytes(sb, [0x48, 0x83, 0xC2, 0x30])
+    // dec r9 (index-- in register)
+    x64_emit_bytes(sb, [0x49, 0xFF, 0xC9])
+    // mov byte [rsp+r9], dl (store digit)
+    x64_emit_bytes(sb, [0x42, 0x88, 0x14, 0x0C])
+    // cmp rax, 0
+    x64_emit_bytes(sb, [0x48, 0x83, 0xF8, 0x00])
+    // jne loop
+    let pos = builder_len(sb)
+    x64_emit_jne(sb, loop_start - (pos + 2))
+    // sign_check: preserved value (qword) in [rsp+40]
+    x64_emit_bytes(sb, [0x48, 0x8B, 0x44, 0x24, 0x28])
+    // test rax, rax
+    x64_emit_bytes(sb, [0x48, 0x85, 0xC0])
+    // jns sign_skip (skip negative write if value >= 0)
+    x64_emit_jns(sb, 8)
+    // dec r9 (index-- in register, for '-')
+    x64_emit_bytes(sb, [0x49, 0xFF, 0xC9])
+    // mov byte [rsp+r9], 0x2d ('-')
+    x64_emit_bytes(sb, [0x42, 0xC6, 0x04, 0x0C, 0x2D])
+    // sign_skip:
+    // lea rsi, [rsp+r9] (rsi = buffer start)
+    x64_emit_bytes(sb, [0x4A, 0x8D, 0x34, 0x0C])
+    // mov rdx, 32
+    x64_emit_bytes(sb, [0x48, 0xC7, 0xC2, 0x20, 0x00, 0x00, 0x00])
+    // sub rdx, r9 (rdx = length)
+    x64_emit_bytes(sb, [0x4C, 0x29, 0xCA])
+    // mov edi, 1 (fd = stdout)
+    x64_emit_bytes(sb, [0xBF, 0x01, 0x00, 0x00, 0x00])
+    // mov eax, 1 (write)
+    x64_emit_bytes(sb, [0xB8, 0x01, 0x00, 0x00, 0x00])
+    // syscall
+    x64_emit_bytes(sb, [0x0F, 0x05])
+    return 0
+}
+
+fn x64_emit_exit_syscall(sb: StrBuilder) -> int {
+    // mov eax, 60 (exit)
+    x64_emit_bytes(sb, [0xB8, 0x3C, 0x00, 0x00, 0x00])
+    // xor edi, edi
+    x64_emit_bytes(sb, [0x31, 0xFF])
+    // syscall
+    x64_emit_bytes(sb, [0x0F, 0x05])
+    return 0
+}
+
+
+
 // Emit the print_int runtime path. Input: integer in `value_reg` (x3..x11).
 // The path computes the decimal digits into a 32-byte stack buffer and
 // writes them through the write syscall, leaving the exit (0) for the caller.
@@ -324,7 +509,7 @@ fn codegen_emit_elf_header(sb: StrBuilder, shoff: int, machine: int, shnum: int)
         codegen_emit_str_hex_byte(sb, 0)
         i = i + 1
     }
-    // type, machine, version, entry, phoff, shoff, flags, ehsize, shentsize, shnum, shstrndx
+    // type, machine, version, entry, phoff, shoff, flags, ehsize, phentsize, phnum, shentsize, shnum, shstrndx
     codegen_emit_u16(sb, ELF_TYPE_RELOC)
     codegen_emit_u16(sb, machine)
     codegen_emit_u32(sb, ELF_VERSION)
@@ -442,7 +627,10 @@ fn codegen_emit_main_code(source: string, tokens: []Token, items: []TopItem, ir:
     let call_arguments = ir.call_arguments
 
     // Register allocation: SSA value -> registers
-    let ssa_reg_pool = [3, 4, 5, 6, 7, 11, 15]
+    let mut use_x64 = false
+    if platform == PLATFORM_LINUX_X64 or platform == PLATFORM_WINDOWS { use_x64 = true }
+    let mut ssa_reg_pool = [3, 4, 5, 6, 7, 11, 15]
+    if use_x64 { ssa_reg_pool = [3, 10, 11, 12, 13, 14, 15] }
     let mut last_use = make([]int, ir.value_count, ir.value_count)
     let mut u_i = 0
     while u_i < ir.value_count { last_use[u_i] = -1; u_i = u_i + 1 }
@@ -534,7 +722,15 @@ fn codegen_emit_main_code(source: string, tokens: []Token, items: []TopItem, ir:
                 return CodegenResult { ok: false, error: "straight-line emission: integer constant too large", object_bytes: "" }
             }
             let reg = registers[instruction.result]
-            codegen_emit_mov_literal(code, reg, value)
+            if use_x64 {
+                if value < 2147483648 {
+                    x64_emit_mov_imm32(code, reg, value)
+                } else {
+                    x64_emit_mov_abs(code, reg, value)
+                }
+            } else {
+                codegen_emit_mov_literal(code, reg, value)
+            }
         } else if instruction.op == IR_UNARY {
             if instruction.left < 0 or instruction.left >= ir.value_count {
                 return CodegenResult { ok: false, error: "IR unary has invalid operand", object_bytes: "" }
@@ -544,7 +740,12 @@ fn codegen_emit_main_code(source: string, tokens: []Token, items: []TopItem, ir:
             }
             let reg = registers[instruction.result]
             let src = registers[instruction.left]
-            codegen_emit_instruction(code, codegen_neg_reg(reg, src))
+            if use_x64 {
+                x64_emit_mov_reg(code, reg, src)
+                x64_emit_neg_reg(code, reg)
+            } else {
+                codegen_emit_instruction(code, codegen_neg_reg(reg, src))
+            }
         } else if instruction.op == IR_BINARY {
             if instruction.left < 0 or instruction.left >= ir.value_count {
                 return CodegenResult { ok: false, error: "IR binary has invalid left operand", object_bytes: "" }
@@ -556,13 +757,32 @@ fn codegen_emit_main_code(source: string, tokens: []Token, items: []TopItem, ir:
             let left = registers[instruction.left]
             let right = registers[instruction.right]
             if instruction.aux == TK_PLUS {
-                codegen_emit_instruction(code, codegen_add_reg(reg, left, right))
+                if use_x64 {
+                    x64_emit_mov_reg(code, reg, left)
+                    x64_emit_add_reg(code, reg, right)
+                } else {
+                    codegen_emit_instruction(code, codegen_add_reg(reg, left, right))
+                }
             } else if instruction.aux == TK_MINUS {
-                codegen_emit_instruction(code, codegen_sub_reg(reg, left, right))
+                if use_x64 {
+                    x64_emit_mov_reg(code, reg, left)
+                    x64_emit_sub_reg(code, reg, right)
+                } else {
+                    codegen_emit_instruction(code, codegen_sub_reg(reg, left, right))
+                }
             } else if instruction.aux == TK_STAR {
-                codegen_emit_instruction(code, codegen_mul_reg(reg, left, right))
+                if use_x64 {
+                    x64_emit_mov_reg(code, reg, left)
+                    x64_emit_mul_reg(code, reg, right)
+                } else {
+                    codegen_emit_instruction(code, codegen_mul_reg(reg, left, right))
+                }
             } else if instruction.aux == TK_SLASH {
-                codegen_emit_instruction(code, codegen_sdiv_reg(reg, left, right))
+                if use_x64 {
+                    x64_emit_sdiv_reg(code, reg, left, right)
+                } else {
+                    codegen_emit_instruction(code, codegen_sdiv_reg(reg, left, right))
+                }
             } else {
                 return CodegenResult { ok: false, error: "straight-line emission: unsupported binary operator", object_bytes: "" }
             }
@@ -586,7 +806,11 @@ fn codegen_emit_main_code(source: string, tokens: []Token, items: []TopItem, ir:
                 return CodegenResult { ok: false, error: "print_int call has invalid argument value", object_bytes: "" }
             }
             let reg = registers[argument]
-            codegen_emit_print_int_path(code, reg, platform)
+            if use_x64 {
+                x64_emit_print_int_path(code, reg)
+            } else {
+                codegen_emit_print_int_path(code, reg, platform)
+            }
             emitted_print = emitted_print + 1
         } else if instruction.op == IR_RETURN {
             // void main: nothing to emit
@@ -600,7 +824,11 @@ fn codegen_emit_main_code(source: string, tokens: []Token, items: []TopItem, ir:
         return CodegenResult { ok: false, error: "straight-line emission requires at least one print_int call", object_bytes: "" }
     }
 
-    codegen_emit_exit_syscall(code, platform)
+    if use_x64 {
+        x64_emit_exit_syscall(code)
+    } else {
+        codegen_emit_exit_syscall(code, platform)
+    }
     let text_bytes = builder_string(code)
     return CodegenResult { ok: true, error: "", object_bytes: text_bytes }
 }
@@ -628,7 +856,9 @@ fn codegen_elf_main_bytes(source: string, tokens: []Token, items: []TopItem, ir:
     let shnum = 4
 
     let obj = str_builder()
-    codegen_emit_elf_header(obj, section_headers_offset, ELF_MACHINE_AARCH64, shnum)
+    let mut machine = ELF_MACHINE_AARCH64
+    if platform == PLATFORM_LINUX_X64 { machine = ELF_MACHINE_X86_64 }
+    codegen_emit_elf_header(obj, section_headers_offset, machine, shnum)
     // .text: pad header area to 64 bytes then emit text
     let mut pad_i = builder_len(obj)
     while pad_i < 64 {

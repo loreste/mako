@@ -311,7 +311,8 @@ integer subset. This is the first end-to-end proof that "Mako compiles Mako"
 is real: the stage-1 compiler (written in Mako, built by stage-0) lexes,
 parses, resolves, type-checks, lowers and verifies a `fn main()`, then emits
 a platform-native object byte-for-byte in Mako (Mach-O on macOS ARM64, ELF64
-on Linux ARM64, COFF on Windows), links it with the system linker
+on Linux — AArch64 and x86_64 — with COFF on Windows pending), links it with
+the system linker
 (`cc`, as the bootstrap contract allows), and produces a runnable executable
 — with no clang/lld/LLVM, no C, and no Rust on the machine-code path.
 
@@ -323,9 +324,15 @@ Platforms and instructions:
   `.text` section at offset 64, null/`_main`/`_start` symbols); `write` syscall
   via `x8 = 64` + `svc #0`; ARM64 instructions are identical to the Mach-O
   path — only the syscall numbers and container differ.
-- **Linux x86_64** and **Windows x86_64**: same straight-line subset; x86_64
-  instructions and (for Windows) a COFF container are the remaining piece of
-  the cross-platform milestone.
+- **Linux x86_64** (`linux` `x86_64`): same straight-line subset; x86_64
+  instruction encodings (`mov`/`add`/`sub`/`mul`/`sdiv`, `neg`, `jns`/`jne`,
+  the print path, the exit path), an ELF64 relocatable object with the
+  x86_64 machine type (`e_machine = 62`), raw `write`/`exit` syscalls
+  (`rax = 1`/`rax = 60`), and a register-indexed buffer store. Verified
+  under an alpine Linux container (Docker), printing the expected
+  `9\n-95\n-99999` output.
+- **Windows x86_64**: x86_64 instructions are implemented but the COFF
+  container is not yet emitted, so Windows is rejected honestly.
 
 The supported shape is deliberately narrow — a single `fn main()` with
 straight-line int literals (including values > 65,535 via `movk` at shift
@@ -344,19 +351,26 @@ How it works:
    straight-line subset (the call is a builtin callee with no IR body; the
    verifier checks argument count/range only). Existing gate fixtures are
    unaffected.
-2. `compiler/zzzzzz_codegen.mko` (new) lowers the verified typed IR to ARM64
-   machine code: exact encodings verified against clang disassembly
-   (`movz`/`movk`, `mov`, `add`/`sub` register and immediate forms, `mul`,
-   `sdiv`, `msub` for modulo, `neg`, `cmp`, `strb` register and immediate
-   offset, `adr`, `svc`, `b.eq`/`b.ge`/`b.ne`, forward/backward unconditional
-   branches), with a small register allocator that reuses registers as
-   straight-line values die (pool: `x3..x7`, `x11`, `x15`).
+2. `compiler/zzzzzz_codegen.mko` (new) lowers the verified typed IR to
+   native machine code: on ARM64, exact encodings verified against clang
+   disassembly (`movz`/`movk`, `mov`, `add`/`sub` register and immediate
+   forms, `mul`, `sdiv`, `msub` for modulo, `neg`, `cmp`, `strb` register
+   and immediate offset, `adr`, `svc`, `b.eq`/`b.ge`/`b.ne`, forward/backward
+   unconditional branches), with a small register allocator that reuses
+   registers as straight-line values die (pool: `x3..x7`, `x11`, `x15`);
+   on x86_64, exact encodings verified against clang disassembly (`mov`/
+   `imul`/`div` register and immediate forms, `neg`, `jns`/`jne`, the
+   register-indexed buffer store, `sub`/`cmp`, `lea`), with a pool
+   (`rbx`, `r10`..`r15`) and a print path whose buffer index and length live
+   in registers instead of stack-slot decrements.
 3. `fn main()` emission writes a 64-bit relocatable object in Mako —
    on macOS a Mach-O object (header, `LC_SEGMENT_64`, `LC_SYMTAB` (null +
    `_main` symbols), one `__text` section, no symtabs/relocs, no dynamic
    loader), on Linux an ELF64 object (header, `.text` section at offset 64,
    null/`_main`/`_start` symbols, `.strtab`/`.symtab`) — byte-for-byte in
-   Mako (`str_builder` + `builder_write_byte` + `write_file`).
+   Mako (`str_builder` + `builder_write_byte` + `write_file`). The ELF writer
+   selects the machine type by platform: `183` (AArch64) on Linux ARM64,
+   `62` (x86_64) on Linux x86_64.
 4. The object is linked via `cc` (`exec_run`); the resulting executable
    runs through the raw syscall interface (`write`/`exit`) with no C
    runtime. The decimal-to-ASCII path uses the same do-while-loop-with-
@@ -367,21 +381,26 @@ How it works:
    non-straight-line fixtures see no changes.
 
 Verified on a straight-line integer program corpus (arithmetic, negative
-values with sign handling, huge literals via movk, multi-print programs,
-register-reuse across prints) through `scripts/selfhost-gate.sh`, which
-asserts the executable runs with exit 0 and prints the expected output.
+values with sign handling, huge literals via movk/movabs, multi-print
+programs, register-reuse across prints) through `scripts/selfhost-gate.sh`,
+which asserts the executable runs with exit 0 and prints the expected output.
+The same fixture corpus runs on Linux x86_64 under an alpine Docker container
+(via `MAKO_HOST_OVERRIDE_OS=linux` + `MAKO_HOST_OVERRIDE_ARCH=x86_64` on macOS,
+and natively on Linux hosts).
 
 Cross-platform verification: the ELF writer is exercised via a documented
 test hook (`MAKO_HOST_OVERRIDE_OS=linux` / `MAKO_HOST_OVERRIDE_ARCH=arm64`
-forces the detected platform without a Linux host) — the emitted object is
-parsed (header, `.text`/`.symtab`/`.strtab` sections, symbols), linked with a
-Linux-target linker on macOS, and executed under an alpine Linux container
-(Docker), printing the expected `9\n-95\n-99999` output. Real Linux hosts
-build the stage-1 binary natively and run the same path.
+and `MAKO_HOST_OVERRIDE_ARCH=x86_64` force the detected platform without a
+Linux host) — the emitted object is parsed (header, `.text`/`.symtab`/
+`.strtab` sections, symbols), linked with a Linux-target linker on macOS,
+and executed under an alpine Linux container (Docker), printing the
+expected `9\n-95\n-99999` output. Real Linux hosts build the stage-1
+binary natively and run the same path.
 
 Known limits (honest, documented — not silently handled):
-- macOS: ARM64 (Mach-O), Linux: ARM64 (ELF64) in this milestone; Linux/Windows
-  x86_64 (ELF64 / COFF) remain the next piece of the cross-platform milestone.
+- macOS: ARM64 (Mach-O); Linux: ARM64 and x86_64 (ELF64); Windows x86_64
+  remains the next piece of the cross-platform milestone (COFF writer not
+  implemented).
 - Straight-line subset only, at most 7 live SSA values, no control flow in
   `main`, no `%`/`^` operands, void `main`, one top-level fn item. Unsupported
   programs are skipped, never miscompiled.
