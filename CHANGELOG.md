@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Self-hosting: simple if/else statement emission (print-arms simple if/else)
+
+The stage-1 native machine-code emission path now supports a slightly wider
+shape of `fn main()`: a **simple if/else statement whose then and else arms
+each contain a single `print_int` call** (void main, one simple `if ... else`,
+`let` bindings outside the branch). The verified typed IR lowers the
+if/else to a 4-block control-flow graph (entry → then → else → merge) and the
+emission converts it to native machine code through a two-pass (scratch-size
+then emit) strategy: entry straight-line code + a signed-comparison
+conditional branch to the else block, then/else arms emitting a print path
+followed by a jump to the merge block, and a void merge block followed by the
+exit path. The merge block is emitted as an empty block; the exit syscall is
+emitted once at the end.
+
+- **Typed IR support** (`compiler/zzzzzz_ir.mko`): the `print_int`-in-arms
+  shape is recognized (`simple_if` + `print_arms`) and lowers to the
+  4-block shape with `IR_BRANCH` in the entry, bare `IR_JUMP` in the arms and
+  a void `IR_RETURN` merge block. Existing gate fixtures are unaffected.
+- **Emission support** (`compiler/zzzzzz_codegen.mko`): a new `codegen_emit_main_code_cfg` path handles the 4-block shape (entry + conditional branch, then block, else block, void merge block) with an honest shape guard — other CFG shapes (return-value merge, `let`-binding merge) and non-main functions are rejected honestly. Signed comparisons lower on both targets: x86_64 (`cmp` + `jle`/`jl`/`jge`/`jg`/`jne`/`je`) and ARM64 (`subs` + `b.le`/`b.lt`/`b.ge`/`b.gt`/`b.ne`/`b.eq`).
+- **Shared emission helper** (`codegen_emit_straightline_block`): the straight-line instruction emission (constants, negation, + - * /, comparisons, `print_int` calls) is now a single helper shared by the straight-line path and the CFG path, instead of two copies.
+- **`scripts/selfhost-gate.sh`** gains an if/else emission gate: runs stage-1 on `compiler/testdata/if_else_print_arms.mko` and asserts the executable prints `42`.
+- Verified end-to-end on macOS ARM64 (Mach-O) and by object inspection on both Linux targets (ELF64, machine 62 x86_64 / machine 183 ARM64). Windows remains unsupported (COFF not implemented).
+
 ## 0.7.6
 
 ### Self-hosting: native machine-code emission — critical proof + Linux x86_64 (ELF64)

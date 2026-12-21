@@ -207,6 +207,49 @@ fn x64_emit_sdiv_reg(sb: StrBuilder, dst: int, left: int, right: int) -> int {
     return 0
 }
 
+// Generic conditional jump (jcc). 2 bytes (opcode + rel8).
+// cc: 0x74 je, 0x75 jne, 0x79 jns, 0x7c jl, 0x7d jge, 0x7e jle, 0x7f jg
+fn x64_emit_jcc(sb: StrBuilder, cc: int, offset: int) -> int {
+    x64_emit_bytes(sb, [cc, offset % 256])
+    return 0
+}
+
+// cmp dst, src — computes dst - src and sets flags. RMX.W + 0x39 + modrm.
+// In AT&T order: "cmp %LHS, %RHS" sets flags for LHS - RHS.
+fn x64_emit_cmp_reg(sb: StrBuilder, lhs: int, rhs: int) -> int {
+    let mut rex = 0x48
+    if rhs >= 8 { rex = rex | 0x04 }
+    if lhs >= 8 { rex = rex | 0x01 }
+    let modrm = 0xC0 | ((rhs & 7) << 3) | (lhs & 7)
+    x64_emit_bytes(sb, [rex, 0x39, modrm])
+    return 0
+}
+
+// subs wzr, left, right — sets flags based on left - right (ARM64, 4 bytes).
+fn codegen_cmp_reg(left: int, right: int) -> int { return 0xEB000000 | (left << 5) | (right << 16) | 31 }
+
+// b.cond — relative condition branch (ARM64, 4 bytes).
+// condition: eq=0, ne=1, hs=2, lo=3, mi=4, pl=5, vs=6, vc=7, hi=8, ls=9, ge=10, lt=11, gt=12, le=13, al=14
+fn codegen_bcond_n(pc_offset: int, target_offset: int, condition: int) -> int {
+    let imm = (target_offset - pc_offset) / 4
+    return 0x54000000 | condition | ((imm & 0x7ffff) << 5)
+}
+
+fn x64_emit_jz(sb: StrBuilder, offset: int) -> int {
+    x64_emit_bytes(sb, [0x74, offset % 256])
+    return 0
+}
+
+fn x64_emit_jnz(sb: StrBuilder, offset: int) -> int {
+    x64_emit_bytes(sb, [0x75, offset % 256])
+    return 0
+}
+
+fn x64_emit_jmp(sb: StrBuilder, offset: int) -> int {
+    x64_emit_bytes(sb, [0xEB, offset % 256])
+    return 0
+}
+
 fn x64_emit_jns(sb: StrBuilder, offset: int) -> int {
     x64_emit_bytes(sb, [0x79, offset % 256])
     return 0
@@ -582,8 +625,146 @@ fn codegen_emit_elf_strtab(sb: StrBuilder) -> int {
     return 0
 }
 
-// Shared: lex/parse/verify main for the straight-line subset and emit
-// the ARM64 instruction stream (the exit stub is emitted by the caller).
+// Shared straight-line instruction emission, used by both the single-block
+// straight-line path and the multi-block CFG path. Emits constants, unary
+// negation, + - * /, signed comparisons, and print_int builtin calls.
+fn codegen_emit_straightline_block(sb: StrBuilder, inst_start: int, inst_end: int,
+    instructions: []IrInstruction, constants: []IrConstant, call_sites: []IrCallSite,
+    call_arguments: []int, registers: []int, value_count: int,
+    use_x64: bool, platform: int, emitted_print: int) -> int {
+    // Emits straight-line code for the given block range and returns the number of print calls emitted.
+    // Uses the same emission logic as codegen_emit_main_code for single-block straight-line code.
+    let mut inst = inst_start
+    let mut printed = emitted_print
+    while inst < inst_end {
+        let instruction = instructions[inst]
+        if instruction.op == IR_PARAM {
+            return -1
+        } else if instruction.op == IR_CONST {
+            if instruction.aux < 0 or instruction.aux >= len(constants) {
+                return -1
+            }
+            let constant = constants[instruction.aux]
+            let value = constant.int_value
+            if value < 0 or value > 9223372036854775807 {
+                return -1
+            }
+            let reg = registers[instruction.result]
+            if use_x64 {
+                if value < 2147483648 {
+                    x64_emit_mov_imm32(sb, reg, value)
+                } else {
+                    x64_emit_mov_abs(sb, reg, value)
+                }
+            } else {
+                codegen_emit_mov_literal(sb, reg, value)
+            }
+        } else if instruction.op == IR_UNARY {
+            if instruction.aux != TK_MINUS {
+                return -1
+            }
+            let reg = registers[instruction.result]
+            let src = registers[instruction.left]
+            if use_x64 {
+                x64_emit_mov_reg(sb, reg, src)
+                x64_emit_neg_reg(sb, reg)
+            } else {
+                codegen_emit_instruction(sb, codegen_neg_reg(reg, src))
+            }
+        } else if instruction.op == IR_BINARY {
+            if instruction.left < 0 or instruction.left >= value_count {
+                return -1
+            }
+            if instruction.right < 0 or instruction.right >= value_count {
+                return -1
+            }
+            let reg = registers[instruction.result]
+            let left = registers[instruction.left]
+            let right = registers[instruction.right]
+            if instruction.aux == TK_PLUS {
+                if use_x64 {
+                    x64_emit_mov_reg(sb, reg, left)
+                    x64_emit_add_reg(sb, reg, right)
+                } else {
+                    codegen_emit_instruction(sb, codegen_add_reg(reg, left, right))
+                }
+            } else if instruction.aux == TK_MINUS {
+                if use_x64 {
+                    x64_emit_mov_reg(sb, reg, left)
+                    x64_emit_sub_reg(sb, reg, right)
+                } else {
+                    codegen_emit_instruction(sb, codegen_sub_reg(reg, left, right))
+                }
+            } else if instruction.aux == TK_STAR {
+                if use_x64 {
+                    x64_emit_mov_reg(sb, reg, left)
+                    x64_emit_mul_reg(sb, reg, right)
+                } else {
+                    codegen_emit_instruction(sb, codegen_mul_reg(reg, left, right))
+                }
+            } else if instruction.aux == TK_SLASH {
+                if use_x64 {
+                    x64_emit_sdiv_reg(sb, reg, left, right)
+                } else {
+                    codegen_emit_instruction(sb, codegen_sdiv_reg(reg, left, right))
+                }
+            } else if instruction.aux == TK_GT or instruction.aux == TK_GE or
+                 instruction.aux == TK_LT or instruction.aux == TK_LE or
+                 instruction.aux == TK_EQ_EQ or instruction.aux == TK_BANG_EQ {
+                // Comparison: cmp left, right — sets flags; the result SSA value is
+                // consumed by the conditional branch in the entry block.
+                if use_x64 {
+                    x64_emit_cmp_reg(sb, left, right)
+                } else {
+                    codegen_emit_instruction(sb, codegen_cmp_reg(left, right))
+                }
+            } else {
+                return -1
+            }
+        } else if instruction.op == IR_CALL {
+            if instruction.aux < 0 or instruction.aux >= len(call_sites) {
+                return -1
+            }
+            let call_site = call_sites[instruction.aux]
+            if call_site.callee_item >= 0 {
+                return -1
+            }
+            if call_site.argument_count != 1 {
+                return -1
+            }
+            let argument_index = call_site.argument_start
+            if argument_index < 0 or argument_index >= len(call_arguments) {
+                return -1
+            }
+            let argument = call_arguments[argument_index]
+            if argument < 0 or argument >= value_count {
+                return -1
+            }
+            let reg = registers[argument]
+            if use_x64 {
+                x64_emit_print_int_path(sb, reg)
+            } else {
+                codegen_emit_print_int_path(sb, reg, platform)
+            }
+            printed = printed + 1
+        } else if instruction.op == IR_RETURN {
+            // void main: nothing to emit
+        } else if instruction.op == IR_PARAM {
+            return -1
+        } else if instruction.op == IR_BRANCH {
+            // handled by caller
+        } else if instruction.op == IR_JUMP {
+            // handled by caller
+        } else if instruction.op == IR_BLOCK_PARAM {
+            // handled by caller
+        } else {
+            return -1
+        }
+        inst = inst + 1
+    }
+    return printed
+}
+
 fn codegen_emit_main_code(source: string, tokens: []Token, items: []TopItem, ir: TypedIr, platform: int) -> CodegenResult {
     // locate main
     let mut main_item = -1
@@ -621,10 +802,17 @@ fn codegen_emit_main_code(source: string, tokens: []Token, items: []TopItem, ir:
 
     let block = ir.blocks[ir.functions[main_fn].entry_block]
     let block_end = block.instruction_start + block.instruction_count
+    let mut function_end = block_end
     let instructions = ir.instructions
     let constants = ir.constants
     let call_sites = ir.call_sites
     let call_arguments = ir.call_arguments
+    // For multi-block functions, function_end is the end of the last block of the function
+    let main_function = ir.functions[main_fn]
+    if main_function.block_count > 1 {
+        let last_block = ir.blocks[main_function.entry_block + main_function.block_count - 1]
+        function_end = last_block.instruction_start + last_block.instruction_count
+    }
 
     // Register allocation: SSA value -> registers
     let mut use_x64 = false
@@ -635,7 +823,7 @@ fn codegen_emit_main_code(source: string, tokens: []Token, items: []TopItem, ir:
     let mut u_i = 0
     while u_i < ir.value_count { last_use[u_i] = -1; u_i = u_i + 1 }
     let mut inst_def = 0
-    while inst_def < block_end {
+    while inst_def < function_end {
         let instruction = instructions[inst_def]
         if instruction.op == IR_UNARY and instruction.left >= 0 and instruction.left < ir.value_count {
             last_use[instruction.left] = inst_def
@@ -653,14 +841,16 @@ fn codegen_emit_main_code(source: string, tokens: []Token, items: []TopItem, ir:
             }
         } else if instruction.op == IR_RETURN and instruction.left >= 0 and instruction.left < ir.value_count {
             last_use[instruction.left] = inst_def
+        } else if instruction.op == IR_JUMP and instruction.left >= 0 and instruction.left < ir.value_count {
+            last_use[instruction.left] = inst_def
         }
         inst_def = inst_def + 1
     }
     let mut def_inst = make([]int, ir.value_count, ir.value_count)
     let mut v_i = 0
     while v_i < ir.value_count { def_inst[v_i] = -1; v_i = v_i + 1 }
-    inst_def = block.instruction_start
-    while inst_def < block_end {
+    inst_def = 0
+    while inst_def < function_end {
         let instruction = instructions[inst_def]
         if instruction.result >= 0 and instruction.result < ir.value_count {
             def_inst[instruction.result] = inst_def
@@ -833,8 +1023,360 @@ fn codegen_emit_main_code(source: string, tokens: []Token, items: []TopItem, ir:
     return CodegenResult { ok: true, error: "", object_bytes: text_bytes }
 }
 
+fn codegen_emit_main_code_cfg(source: string, tokens: []Token, items: []TopItem, ir: TypedIr, platform: int, main_item: int, main_fn: int) -> CodegenResult {
+    let function = ir.functions[main_fn]
+    let entry_block_idx = function.entry_block
+    let block_count = function.block_count
+    let instructions = ir.instructions
+    let constants = ir.constants
+    let call_sites = ir.call_sites
+    let call_arguments = ir.call_arguments
+
+    // Only the print-arms simple if/else shape is supported:
+    // entry straight-line + IR_BRANCH, then/else blocks with print_int calls,
+    // merge block (void IR_RETURN).
+    if block_count != 4 {
+        return CodegenResult { ok: false, error: "cfg emission: expected a 4-block simple if/else", object_bytes: "" }
+    }
+    let entry_block = ir.blocks[entry_block_idx]
+    let then_block = ir.blocks[entry_block_idx + 1]
+    let else_block = ir.blocks[entry_block_idx + 2]
+    let merge_block = ir.blocks[entry_block_idx + 3]
+    let entry_end = entry_block.instruction_start + entry_block.instruction_count
+    let merge_end = merge_block.instruction_start + merge_block.instruction_count
+
+    // Honest shape guard: then/else blocks must end with bare IR_JUMP (no value),
+    // the merge block must be a single void IR_RETURN, and then/else blocks must
+    // contain print_int calls only (no return values, no owned values).
+    let mut block_ok = true
+    let mut g_inst = then_block.instruction_start
+    while g_inst < then_block.instruction_start + then_block.instruction_count {
+        let instruction = instructions[g_inst]
+        if instruction.op != IR_CALL and instruction.op != IR_CONST and instruction.op != IR_UNARY and instruction.op != IR_BINARY and instruction.op != IR_JUMP {
+            block_ok = false
+        }
+        if instruction.op == IR_JUMP and instruction.left >= 0 { block_ok = false }
+        g_inst = g_inst + 1
+    }
+    g_inst = else_block.instruction_start
+    while g_inst < else_block.instruction_start + else_block.instruction_count {
+        let instruction = instructions[g_inst]
+        if instruction.op != IR_CALL and instruction.op != IR_CONST and instruction.op != IR_UNARY and instruction.op != IR_BINARY and instruction.op != IR_JUMP {
+            block_ok = false
+        }
+        if instruction.op == IR_JUMP and instruction.left >= 0 { block_ok = false }
+        g_inst = g_inst + 1
+    }
+    g_inst = merge_block.instruction_start
+    while g_inst < merge_end {
+        let instruction = instructions[g_inst]
+        if instruction.op != IR_RETURN or instruction.left >= 0 { block_ok = false }
+        g_inst = g_inst + 1
+    }
+    if not block_ok {
+        return CodegenResult { ok: false, error: "cfg emission: only print-arms simple if/else is supported", object_bytes: "" }
+    }
+
+    // Find the IR_BRANCH in the entry block (its left holds the comparison value)
+    let mut branch_inst = -1
+    let mut e_probe = entry_block.instruction_start
+    while e_probe < entry_end {
+        if instructions[e_probe].op == IR_BRANCH { branch_inst = e_probe }
+        e_probe = e_probe + 1
+    }
+    if branch_inst < 0 {
+        return CodegenResult { ok: false, error: "cfg emission: entry block has no branch", object_bytes: "" }
+    }
+    let branch_left = instructions[branch_inst].left
+    // Find the comparison instruction that defines the branch condition (its op is TK_GT/LT/etc.)
+    let mut comparison_op = -1
+    let mut c_probe = entry_block.instruction_start
+    while c_probe < entry_end {
+        let instruction = instructions[c_probe]
+        if instruction.op == IR_BINARY and instruction.result == branch_left {
+            comparison_op = instruction.aux
+        }
+        c_probe = c_probe + 1
+    }
+    if comparison_op < 0 {
+        return CodegenResult { ok: false, error: "cfg emission: branch condition is not a comparison", object_bytes: "" }
+    }
+
+    // Register allocation over all blocks (same algorithm as straight-line)
+    let mut use_x64 = false
+    if platform == PLATFORM_LINUX_X64 or platform == PLATFORM_WINDOWS { use_x64 = true }
+    let mut ssa_reg_pool = [3, 4, 5, 6, 7, 11, 15]
+    if use_x64 { ssa_reg_pool = [3, 10, 11, 12, 13, 14, 15] }
+
+    let mut last_use = make([]int, ir.value_count, ir.value_count)
+    let mut u_i = 0
+    while u_i < ir.value_count { last_use[u_i] = -1; u_i = u_i + 1 }
+    let mut def_inst = make([]int, ir.value_count, ir.value_count)
+    let mut d_i = 0
+    while d_i < ir.value_count { def_inst[d_i] = -1; d_i = d_i + 1 }
+
+    let function_end = merge_block.instruction_start + merge_block.instruction_count
+    let mut inst = 0
+    while inst < function_end {
+        let instruction = instructions[inst]
+        if instruction.op == IR_UNARY and instruction.left >= 0 and instruction.left < ir.value_count {
+            last_use[instruction.left] = inst
+        } else if instruction.op == IR_BINARY {
+            if instruction.left >= 0 and instruction.left < ir.value_count { last_use[instruction.left] = inst }
+            if instruction.right >= 0 and instruction.right < ir.value_count { last_use[instruction.right] = inst }
+        } else if instruction.op == IR_CALL {
+            if instruction.aux >= 0 and instruction.aux < len(call_sites) {
+                let call_site = call_sites[instruction.aux]
+                let argument_index = call_site.argument_start
+                if argument_index >= 0 and argument_index < len(call_arguments) {
+                    let argument = call_arguments[argument_index]
+                    if argument >= 0 and argument < ir.value_count { last_use[argument] = inst }
+                }
+            }
+        } else if instruction.op == IR_RETURN and instruction.left >= 0 and instruction.left < ir.value_count {
+            last_use[instruction.left] = inst
+        } else if instruction.op == IR_JUMP and instruction.left >= 0 and instruction.left < ir.value_count {
+            last_use[instruction.left] = inst
+        }
+        if instruction.result >= 0 and instruction.result < ir.value_count {
+            def_inst[instruction.result] = inst
+        }
+        inst = inst + 1
+    }
+
+    let mut registers = make([]int, ir.value_count, ir.value_count)
+    let mut v2 = 0
+    while v2 < ir.value_count {
+        if last_use[v2] < 0 {
+            registers[v2] = 0
+        } else {
+            let def_position = def_inst[v2]
+            let mut assigned = -1
+            let mut pool_i = 0
+            while pool_i < len(ssa_reg_pool) {
+                let candidate = ssa_reg_pool[pool_i]
+                let mut conflict = false
+                let mut u2 = 0
+                while u2 < ir.value_count {
+                    if u2 != v2 and def_inst[u2] >= 0 and last_use[u2] >= 0 and
+                        registers[u2] == candidate and
+                        def_inst[u2] <= last_use[v2] and last_use[u2] >= def_position {
+                        conflict = true
+                    }
+                    u2 = u2 + 1
+                }
+                if not conflict {
+                    assigned = candidate
+                    break
+                }
+                pool_i = pool_i + 1
+            }
+            if assigned < 0 {
+                return CodegenResult { ok: false, error: "cfg emission: too many live SSA values", object_bytes: "" }
+            }
+            registers[v2] = assigned
+        }
+        v2 = v2 + 1
+    }
+
+    // PASS 1: compute each block's size via scratch emission
+    let mut block_sizes = make([]int, block_count, block_count)
+    let mut block_starts = make([]int, block_count, block_count)
+    let mut pos = 0
+
+    // Entry block: straight-line + conditional branch (x86_64: 2 bytes; ARM64: 4 bytes)
+    let scratch_entry = str_builder()
+    let mut e_inst = entry_block.instruction_start
+    while e_inst < entry_end {
+        let instruction = instructions[e_inst]
+        if instruction.op == IR_BRANCH {
+            // branch byte size handled below
+        } else {
+            codegen_emit_straightline_block(scratch_entry, e_inst, e_inst + 1, instructions, constants, call_sites, call_arguments, registers, ir.value_count, use_x64, platform, 0)
+        }
+        e_inst = e_inst + 1
+    }
+    let entry_straightline = builder_len(scratch_entry)
+    block_starts[0] = pos
+    block_sizes[0] = entry_straightline + (if use_x64 { 2 } else { 4 })
+    pos = pos + block_sizes[0]
+
+    // Then block: straight-line + bare jump to merge (2 bytes x86_64 / 4 bytes ARM64)
+    let scratch_then = str_builder()
+    let mut t_inst = then_block.instruction_start
+    while t_inst < then_block.instruction_start + then_block.instruction_count {
+        let instruction = instructions[t_inst]
+        if instruction.op == IR_JUMP {
+            // bare jump — handled in pass 2
+        } else {
+            codegen_emit_straightline_block(scratch_then, t_inst, t_inst + 1, instructions, constants, call_sites, call_arguments, registers, ir.value_count, use_x64, platform, 0)
+        }
+        t_inst = t_inst + 1
+    }
+    let then_straightline = builder_len(scratch_then)
+    block_starts[1] = pos
+    block_sizes[1] = then_straightline + (if use_x64 { 2 } else { 4 })
+    pos = pos + block_sizes[1]
+
+    // Else block: straight-line + bare jump to merge
+    let scratch_else = str_builder()
+    let mut es_inst = else_block.instruction_start
+    while es_inst < else_block.instruction_start + else_block.instruction_count {
+        let instruction = instructions[es_inst]
+        if instruction.op == IR_JUMP {
+            // bare jump — handled in pass 2
+        } else {
+            codegen_emit_straightline_block(scratch_else, es_inst, es_inst + 1, instructions, constants, call_sites, call_arguments, registers, ir.value_count, use_x64, platform, 0)
+        }
+        es_inst = es_inst + 1
+    }
+    let else_straightline = builder_len(scratch_else)
+    block_starts[2] = pos
+    block_sizes[2] = else_straightline + (if use_x64 { 2 } else { 4 })
+    pos = pos + block_sizes[2]
+
+    // Merge block: void IR_RETURN — no bytes
+    block_starts[3] = pos
+    block_sizes[3] = 0
+    pos = pos + block_sizes[3]
+
+    // PASS 2: emit real code with correct offsets
+    let mut code = str_builder()
+    let mut emitted_print = 0
+
+    // Entry block
+    let mut e_inst2 = entry_block.instruction_start
+    while e_inst2 < entry_end {
+        let instruction = instructions[e_inst2]
+        if instruction.op == IR_BRANCH {
+            // Conditional branch: jump to the else block if the condition is false
+            let else_start = block_starts[2]
+            if use_x64 {
+                // Signed-comparison jcc opcodes: GT->jle, GE->jl, LT->jge, LE->jg, EQ->jne, NE->je
+                let mut cc = 0x74
+                if comparison_op == TK_GT { cc = 0x7e }
+                if comparison_op == TK_GE { cc = 0x7c }
+                if comparison_op == TK_LT { cc = 0x7d }
+                if comparison_op == TK_LE { cc = 0x7f }
+                if comparison_op == TK_EQ_EQ { cc = 0x75 }
+                if comparison_op == TK_BANG_EQ { cc = 0x74 }
+                let offset_to_else = else_start - (builder_len(code) + 2)
+                x64_emit_jcc(code, cc, offset_to_else)
+            } else {
+                // ARM64 conditional branch: jump to else block if the condition is false
+                let mut cond = 0
+                if comparison_op == TK_GT { cond = 13 }
+                if comparison_op == TK_GE { cond = 11 }
+                if comparison_op == TK_LT { cond = 10 }
+                if comparison_op == TK_LE { cond = 12 }
+                if comparison_op == TK_EQ_EQ { cond = 1 }
+                if comparison_op == TK_BANG_EQ { cond = 0 }
+                codegen_emit_instruction(code, codegen_bcond_n(builder_len(code), else_start, cond))
+            }
+        } else {
+            let printed = codegen_emit_straightline_block(code, e_inst2, e_inst2 + 1, instructions, constants, call_sites, call_arguments, registers, ir.value_count, use_x64, platform, 0)
+            if printed < 0 {
+                return CodegenResult { ok: false, error: "cfg emission: failed to emit entry block instruction", object_bytes: "" }
+            }
+            emitted_print = emitted_print + printed
+        }
+        e_inst2 = e_inst2 + 1
+    }
+
+    // Then block: straight-line + bare jump to merge
+    let mut t_inst2 = then_block.instruction_start
+    while t_inst2 < then_block.instruction_start + then_block.instruction_count {
+        let instruction = instructions[t_inst2]
+        if instruction.op == IR_JUMP {
+            let merge_start = block_starts[3]
+            if use_x64 {
+                let offset_to_merge = merge_start - (builder_len(code) + 2)
+                x64_emit_jmp(code, offset_to_merge)
+            } else {
+                codegen_emit_instruction(code, codegen_bcond_n(builder_len(code), merge_start, 14))
+            }
+        } else {
+            let printed = codegen_emit_straightline_block(code, t_inst2, t_inst2 + 1, instructions, constants, call_sites, call_arguments, registers, ir.value_count, use_x64, platform, 0)
+            if printed < 0 {
+                return CodegenResult { ok: false, error: "cfg emission: failed to emit then block instruction", object_bytes: "" }
+            }
+            emitted_print = emitted_print + printed
+        }
+        t_inst2 = t_inst2 + 1
+    }
+
+    // Else block: straight-line + bare jump to merge
+    let mut es_inst2 = else_block.instruction_start
+    while es_inst2 < else_block.instruction_start + else_block.instruction_count {
+        let instruction = instructions[es_inst2]
+        if instruction.op == IR_JUMP {
+            let merge_start = block_starts[3]
+            if use_x64 {
+                let offset_to_merge = merge_start - (builder_len(code) + 2)
+                x64_emit_jmp(code, offset_to_merge)
+            } else {
+                codegen_emit_instruction(code, codegen_bcond_n(builder_len(code), merge_start, 14))
+            }
+        } else {
+            let printed = codegen_emit_straightline_block(code, es_inst2, es_inst2 + 1, instructions, constants, call_sites, call_arguments, registers, ir.value_count, use_x64, platform, 0)
+            if printed < 0 {
+                return CodegenResult { ok: false, error: "cfg emission: failed to emit else block instruction", object_bytes: "" }
+            }
+            emitted_print = emitted_print + printed
+        }
+        es_inst2 = es_inst2 + 1
+    }
+
+    // Merge block: void IR_RETURN — nothing to emit
+    let mut m_inst2 = merge_block.instruction_start
+    while m_inst2 < merge_end {
+        let instruction = instructions[m_inst2]
+        if instruction.op == IR_RETURN {
+            // void main: nothing to emit
+        } else {
+            return CodegenResult { ok: false, error: "cfg emission: unsupported merge block instruction", object_bytes: "" }
+        }
+        m_inst2 = m_inst2 + 1
+    }
+
+    if emitted_print == 0 {
+        return CodegenResult { ok: false, error: "cfg emission: at least one print_int call required", object_bytes: "" }
+    }
+
+    if use_x64 {
+        x64_emit_exit_syscall(code)
+    } else {
+        codegen_emit_exit_syscall(code, platform)
+    }
+    let text_bytes = builder_string(code)
+    return CodegenResult { ok: true, error: "", object_bytes: text_bytes }
+}
+
 fn codegen_elf_main_bytes(source: string, tokens: []Token, items: []TopItem, ir: TypedIr, platform: int) -> CodegenResult {
-    let codegen = codegen_emit_main_code(source, tokens, items, ir, platform)
+    // Find main and IR function to pick the emission path
+    let mut main_item = -1
+    let mut i = 0
+    while i < len(items) {
+        if items[i].kind == ITEM_FN {
+            let name = source[items[i].name_start:items[i].name_end]
+            if name == "main" { main_item = i }
+        }
+        i = i + 1
+    }
+    let mut main_fn = -1
+    if main_item >= 0 {
+        let mut k = 0
+        while k < len(ir.functions) {
+            if ir.functions[k].item == main_item { main_fn = k }
+            k = k + 1
+        }
+    }
+    let is_multi_block = main_fn >= 0 and ir.functions[main_fn].block_count > 1
+    let codegen = if is_multi_block {
+        codegen_emit_main_code_cfg(source, tokens, items, ir, platform, main_item, main_fn)
+    } else {
+        codegen_emit_main_code(source, tokens, items, ir, platform)
+    }
     if not codegen.ok { return codegen }
     let text_bytes = codegen.object_bytes
     let text_len = str_len(text_bytes)
@@ -918,6 +1460,26 @@ fn codegen_main_bytes(source: string, tokens: []Token, items: []TopItem, ir: Typ
     if platform == 0 {
         return CodegenResult { ok: false, error: "unsupported host platform", object_bytes: "" }
     }
+    // Determine main and IR function to pick the emission path
+    let mut main_item = -1
+    let mut i = 0
+    while i < len(items) {
+        if items[i].kind == ITEM_FN {
+            let name = source[items[i].name_start:items[i].name_end]
+            if name == "main" { main_item = i }
+        }
+        i = i + 1
+    }
+    let mut main_fn = -1
+    if main_item >= 0 {
+        let mut k = 0
+        while k < len(ir.functions) {
+            if ir.functions[k].item == main_item { main_fn = k }
+            k = k + 1
+        }
+    }
+    let is_multi_block = main_fn >= 0 and ir.functions[main_fn].block_count > 1
+
     if platform == PLATFORM_LINUX or platform == PLATFORM_LINUX_X64 {
         return codegen_elf_main_bytes(source, tokens, items, ir, platform)
     }
@@ -925,7 +1487,11 @@ fn codegen_main_bytes(source: string, tokens: []Token, items: []TopItem, ir: Typ
         return CodegenResult { ok: false, error: "straight-line emission: unsupported platform", object_bytes: "" }
     }
 
-    let codegen = codegen_emit_main_code(source, tokens, items, ir, platform)
+    let codegen = if is_multi_block {
+        codegen_emit_main_code_cfg(source, tokens, items, ir, platform, main_item, main_fn)
+    } else {
+        codegen_emit_main_code(source, tokens, items, ir, platform)
+    }
     if not codegen.ok { return codegen }
     let text_bytes = codegen.object_bytes
     let text_len = str_len(text_bytes)

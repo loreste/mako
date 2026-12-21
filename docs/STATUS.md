@@ -126,6 +126,7 @@ Capability equivalents of the Go application stdlib. Mako names (`concat`,
 
 | Check | Result |
 |-------|--------|
+| Simple if/else statement emission (print-arms shape) | PASS — 4-block typed IR lowering + two-pass CFG emission; `scripts/selfhost-gate.sh` if/else gate (`if_else_print_arms.mko` prints `42`); macOS ARM64 Mach-O end-to-end; ELF64 object structure verified on Linux ARM64 + x86_64 (machine 183/62; entry `cmp`/`subs` + `b.cond`/`jcc` targets, then-block jump to merge, void merge, exit at merge). Return-value merge + `let`-binding merge shapes still rejected honestly. |
 | Ownership free + no double-free (match Own, bind-scope, alias mut `__own`, move/clone) | PASS — ASan: `double_free_guard_test`, `match_own_free_test`, `own_branch_regress_test`, ownership suite |
 | `cargo build --release` | PASS |
 | `cargo test --release` | PASS — **146** unit tests (2026-08-19) |

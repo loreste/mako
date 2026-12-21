@@ -334,16 +334,40 @@ Platforms and instructions:
 - **Windows x86_64**: x86_64 instructions are implemented but the COFF
   container is not yet emitted, so Windows is rejected honestly.
 
-The supported shape is deliberately narrow — a single `fn main()` with
+The supported shapes are deliberately narrow — (a) a single `fn main()` with
 straight-line int literals (including values > 65,535 via `movk` at shift
 16/32/48), `+`, `-`, `*`, `/`, unary negation, local `let` bindings, and one
-or more `print_int` calls (argument int-typed) — and a hard rejection
+or more `print_int` calls (argument int-typed), and (b) a single
+`fn main()` with one simple `if/else` statement whose then and else arms
+each contain a single `print_int` call, with `let` bindings and the
+condition (`value <cmp> <value>`) in the entry block — and a hard rejection
 (no miscompilation) for anything else. Drained straight-line work does not
 bypass the typed-IR pipeline: the emission consumes the verified typed IR,
-so the IR verifier gates every emitted program. Programs that are not
-straight-line (control flow, multiple functions, struct literals, arrays,
-maps, `%`/`^`, parameters in `main`, > 7 live SSA values) are skipped silently
-and never emitted.
+so the IR verifier gates every emitted program. Programs that are not in
+one of these shapes (return-value merge, `let`-binding merge, nested
+control flow, multiple functions, struct literals, arrays, maps, `%`/`^`,
+parameters in `main`, > 7 live SSA values) are skipped silently and never
+emitted.
+
+### Simple if/else emission (print-arms shape)
+
+Stage-1 also lowers and emits the simple if/else shape: a single
+`if/else` whose then and else arms each contain a single `print_int` call.
+The typed IR lowers the shape to a 4-block control-flow graph (entry with
+straight-line code + `IR_BRANCH`, then/else arms with a `print_int` call
+and a bare `IR_JUMP` to the merge block, and a void `IR_RETURN` merge block).
+The emission is a two-pass (scratch-size then emit) strategy:
+
+- Pass 1 scratch-emits straight-line code per block to compute exact byte
+  sizes and layout.
+- Pass 2 emits the entry block (straight-line + signed-comparison
+  conditional branch to the else block: x86_64 `cmp` + `jle`/`jl`/`jge`/`jg`/
+  `jne`/`je`; ARM64 `subs` + `b.le`/`b.lt`/`b.ge`/`b.gt`/`b.ne`/`b.eq`),
+  then emits each arm (straight-line print path + unconditional jump to the
+  merge block), then emits the merge block (empty) and the exit path.
+
+Signed comparisons are used (e.g. `value > 0`); unsigned comparisons and
+`let`-binding-merge if/else shapes are not yet emitted (rejected honestly).
 
 How it works:
 
@@ -385,6 +409,18 @@ values with sign handling, huge literals via movk/movabs, multi-print
 programs, register-reuse across prints) through `scripts/selfhost-gate.sh`,
 which asserts the executable runs with exit 0 and prints the expected output.
 The same fixture corpus runs on Linux x86_64 under an alpine Docker container
+(via `MAKO_HOST_OVERRIDE_OS=linux` + `MAKO_HOST_OVERRIDE_ARCH=x86_64` on macOS,
+and natively on Linux hosts).
+
+The if/else emission is verified end-to-end on macOS ARM64 (Mach-O) and by
+object inspection on Linux ARM64/x86_64 (ELF64 relocatable objects: valid
+headers, `.text` section layout with correct branch targets, signed
+comparisons in the entry block, then-block jump over the else block, and a
+single exit syscall at the merge point). The gate runs on every push via the
+`selfhost-gate.sh` if/else emission check (`compiler/testdata/if_else_print_arms.mko`
+prints `42`). Linux ELF executables are verified under alpine Docker on the
+straight-line fixture; please also verify the if/else fixture there when
+Docker is available before relying on it there.
 (via `MAKO_HOST_OVERRIDE_OS=linux` + `MAKO_HOST_OVERRIDE_ARCH=x86_64` on macOS,
 and natively on Linux hosts).
 

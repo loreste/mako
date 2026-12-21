@@ -361,6 +361,7 @@ fn lower_typed_ir(
         let mut simple_if = false
         let mut merge_return_values = false
         let mut simple_merge_if = false
+        let mut print_arms = false
         if supported and if_count == 0 and return_count > 1 { supported = false }
         if supported and if_count > 1 { supported = false }
         if supported and if_count == 1 {
@@ -408,6 +409,14 @@ fn lower_typed_ir(
                 statements[second_child].kind == STMT_LET and return_count == 1 and fallthrough_return >= 0 {
                 continuation_return = fallthrough_return
                 simple_merge_if = true
+            } else if supported and has_else and statements[first_child].kind == STMT_EXPR and
+                statements[second_child].kind == STMT_EXPR and
+                statement_is_print_int_call(statements, expressions, first_child, source, tokens) and
+                statement_is_print_int_call(statements, expressions, second_child, source, tokens) {
+                then_return = first_child
+                continuation_return = second_child
+                simple_if = true
+                print_arms = true
             } else {
                 supported = false
             }
@@ -751,15 +760,72 @@ fn lower_typed_ir(
             })
 
             let then_statement = statements[then_return]
+            let continuation_statement = statements[continuation_return]
             let then_start = len(instructions)
+            if not print_arms {
+                i = 0
+                while i < len(then_instructions) {
+                    instructions = append(instructions, then_instructions[i])
+                    i = i + 1
+                }
+            }
+            if print_arms {
+            let print_arms_block_start = len(instructions)
             i = 0
             while i < len(then_instructions) {
                 instructions = append(instructions, then_instructions[i])
                 i = i + 1
             }
+            instructions = append(instructions, IrInstruction {
+                op: IR_JUMP, result: -1, type_kind: SEM_UNKNOWN,
+                left: -1, right: -1, aux: -1, token: then_statement.token_start,
+            })
+            let print_then_successor = len(successors)
+            successors = append(successors, entry_block + 3)
+            blocks = append(blocks, IrBlock {
+                function: function_index, instruction_start: print_arms_block_start,
+                instruction_count: len(instructions) - print_arms_block_start,
+                terminator: len(instructions) - 1, successor_start: print_then_successor, successor_count: 1,
+            })
+
+            let print_else_block_start = len(instructions)
+            i = 0
+            while i < len(else_instructions) {
+                instructions = append(instructions, else_instructions[i])
+                i = i + 1
+            }
+            instructions = append(instructions, IrInstruction {
+                op: IR_JUMP, result: -1, type_kind: SEM_UNKNOWN,
+                left: -1, right: -1, aux: -1, token: continuation_statement.token_start,
+            })
+            let print_else_successor = len(successors)
+            successors = append(successors, entry_block + 3)
+            blocks = append(blocks, IrBlock {
+                function: function_index, instruction_start: print_else_block_start,
+                instruction_count: len(instructions) - print_else_block_start,
+                terminator: len(instructions) - 1, successor_start: print_else_successor, successor_count: 1,
+            })
+
+            let print_merge_start = len(instructions)
+            instructions = append(instructions, IrInstruction {
+                op: IR_RETURN, result: -1, type_kind: SEM_UNKNOWN,
+                left: -1, right: -1, aux: -1, token: branch_statement.token_end,
+            })
+            blocks = append(blocks, IrBlock {
+                function: function_index, instruction_start: print_merge_start, instruction_count: 1,
+                terminator: print_merge_start, successor_start: len(successors), successor_count: 0,
+            })
+            functions = append(functions, IrFunction {
+                item: signature.item, entry_block: entry_block, block_count: 4,
+                parameter_count: parameter_count, value_start: value_start,
+                value_count: next_value - value_start,
+            })
+            signature_index = signature_index + 1
+            continue
+            }
+
             let then_value = if then_statement.expr_root >= 0 and then_statement.expr_root < len(expression_values) { expression_values[then_statement.expr_root] } else { -1 }
             let then_type = if then_statement.expr_root >= 0 and then_statement.expr_root < len(expression_types) { expression_types[then_statement.expr_root] } else { SEM_UNKNOWN }
-            let continuation_statement = statements[continuation_return]
             let continuation_value = if continuation_statement.expr_root >= 0 and continuation_statement.expr_root < len(expression_values) { expression_values[continuation_statement.expr_root] } else { -1 }
             let continuation_type = if continuation_statement.expr_root >= 0 and continuation_statement.expr_root < len(expression_types) { expression_types[continuation_statement.expr_root] } else { SEM_UNKNOWN }
             if merge_return_values {

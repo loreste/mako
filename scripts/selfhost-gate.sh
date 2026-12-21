@@ -431,4 +431,23 @@ if [[ "$straight_output" != "$straight_expected" ]]; then
   exit 1
 fi
 
+# Simple if/else statement emission gate: the stage-1 compiler emits a
+# platform-native object for a void `fn main()` with a simple if/else
+# whose arms contain print_int calls.
+if_else_result="$("$stage1" "$repo_dir/compiler/testdata/if_else_print_arms.mko")"
+if [[ "$if_else_result" != *"$marker"* ]]; then
+  echo "selfhost frontend gate: if/else emission did not fire" >&2
+  exit 1
+fi
+if_else_exe="$(echo "$if_else_result" | sed -n "s/^${marker}//p")"
+if [[ -z "$if_else_exe" || ! -x "$if_else_exe" ]]; then
+  echo "selfhost frontend gate: if/else executable not produced" >&2
+  exit 1
+fi
+if_else_output="$("$if_else_exe" 2>&1)"
+if [[ "$if_else_output" != "42" ]]; then
+  echo "selfhost frontend gate: if/else output mismatch: '$if_else_output'" >&2
+  exit 1
+fi
+
 echo "selfhost frontend gate: ok"

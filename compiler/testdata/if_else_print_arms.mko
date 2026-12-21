@@ -1,0 +1,10 @@
+pack main
+
+fn main() {
+    let value = 42
+    if value > 0 {
+        print_int(value)
+    } else {
+        print_int(0)
+    }
+}

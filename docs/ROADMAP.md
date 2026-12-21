@@ -61,6 +61,7 @@ C **488 passed, 0 failed** · native **488 passed, 0 failed** (per-file sweep) �
 | **0.7.0** | Generics parity (multi-bound, where, associated types, vtables, fixed-size arrays), systems primitives, channel/actor fast-path beating Rust | **Shipped** |
 | **0.7.1–0.7.3** | Full native backend parity for systems/Go 1.21–1.23 primitives, `#[align(N)]`/`#[cache_aligned]`/`sizeof`/`alignof`/`offsetof`/`static_assert`, kernel poller (`kqueue`/`epoll`), `mmap_file`/`alloc_aligned`, structs with `enum` fields across `kick`/`join`, nested `[][]T` and struct-payload slice appends (memory-safety hardening) | **Shipped** |
 | **0.7.6** | Self-hosting: native machine-code emission (Mach-O on macOS ARM64, ELF64 on Linux ARM64 + x86_64), `host_os()`/`host_arch()` builtins, `MAKO_HOST_OVERRIDE_OS/ARCH` verification hook, `scripts/selfhost-gate.sh` straight-line gate | **This release** |
+| **0.7.x** | Stage-1 native emission extended to simple if/else (print-arms shape): 4-block typed IR lowering + two-pass CFG emission (signed comparisons, `b.cond`/`jcc` entry branch, then/else arm jumps, void merge block, exit at merge), shared straight-line helper, `selfhost-gate.sh` if/else gate + `compiler/testdata/if_else_print_arms.mko` fixture | **Planned — in progress** |
 | **0.7.x** | Further patches on 0.7 | **Planned** as needed |
 | **1.0** | Stability contract (compat, LTS-ish discipline) | **Planned** after the 0.x series |
 
