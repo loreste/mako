@@ -1,13 +1,13 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.12.0.schema.json
 PackageIdentifier: loreste.mako
-PackageVersion: 0.4.17
+PackageVersion: 0.7.6
 InstallerType: zip
 NestedInstallerType: portable
-ReleaseDate: 2026-07-22
+ReleaseDate: 2026-12-19
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/loreste/mako/releases/download/v0.4.17/mako-x86_64-pc-windows-msvc.zip
-  InstallerSha256: ED48590BC986FDFE7F2D7E479C8C62838D3B6EF5B0E0258A4B86399468577A58
+  InstallerUrl: https://github.com/loreste/mako/releases/download/v0.7.6/mako-x86_64-pc-windows-msvc.zip
+  InstallerSha256: 14D35E1173A6D9CF6D9568ECC10536A594162DD524F2F383EC7859F32A749ED5
   NestedInstallerFiles:
   - RelativeFilePath: mako-x86_64-pc-windows-msvc\bin\mako.exe
     PortableCommandAlias: mako
