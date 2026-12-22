@@ -165,10 +165,28 @@ pub struct FnDef {
     pub no_alloc: bool,
     /// Compiler-checked API stability (`#[stable]` / `#[deprecated(...)]`).
     pub stability: ApiStability,
-    /// `prove` contracts: conditions the compiler verifies or emits as runtime assertions.
-    pub contracts: Vec<Expr>,
+    /// `requires` / `ensures` clauses. Drained into ordinary checks by
+    /// `desugar::lower_contracts`, so later passes never see them here.
+    pub contracts: Vec<Contract>,
     /// Origin file path for pulled modules (diagnostics).
     pub source_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractKind {
+    /// Precondition (`requires`, or its older spelling `prove`).
+    Requires,
+    /// Postcondition; `result` names the return value.
+    Ensures,
+    /// Loop invariant.
+    Invariant,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Contract {
+    pub kind: ContractKind,
+    pub cond: Expr,
+    pub line: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]

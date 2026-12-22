@@ -499,6 +499,10 @@ A `Result` used as a bare statement is an **error**.
 Debug and release (`-O3 -flto -DNDEBUG`): abort on OOB. Generated code defines
 `MAKO_SAFE_DEFAULT`. Explicit opt-out: `unsafe` / `unsafe_index` only.
 
+`mako prove` additionally proves indexing in range before the program runs,
+including inside `unsafe { }`. Runtime checks stay on regardless. See Contracts
+in [LANGUAGE_SPEC.md](../LANGUAGE_SPEC.md).
+
 ### Iterator invalidation (SAFE-011)
 
 Mutating or reassigning the iterated collection inside a `for` loop body is a

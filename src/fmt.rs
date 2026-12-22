@@ -183,7 +183,10 @@ fn fmt_item(item: &Item) -> String {
                 o.push_str(" -> ");
                 o.push_str(&fmt_type(ret));
             }
-            o.push(' ');
+            o.push_str(&fmt_contracts(
+                f.contracts.iter().map(|c| (c.kind, &c.cond)),
+                0,
+            ));
             o.push_str(&fmt_block(&f.body, 0));
             o
         }
@@ -194,6 +197,17 @@ fn fmt_item(item: &Item) -> String {
             }
             o.push_str("on ");
             o.push_str(&on.ty);
+            if !on.type_params.is_empty() {
+                let params: Vec<String> = on
+                    .type_params
+                    .iter()
+                    .map(|p| match on.type_bounds.get(p) {
+                        Some(b) if !b.is_empty() => format!("{p}: {}", b.join(" + ")),
+                        _ => p.clone(),
+                    })
+                    .collect();
+                o.push_str(&format!("[{}]", params.join(", ")));
+            }
             if let Some(ref iface) = on.iface {
                 o.push_str(" : ");
                 o.push_str(iface);
@@ -391,6 +405,48 @@ fn fmt_type(t: &TypeExpr) -> String {
     }
 }
 
+/// Contract clauses, one per line, up to where the opening `{` goes.
+fn fmt_contracts<'a>(
+    clauses: impl Iterator<Item = (ContractKind, &'a Expr)>,
+    indent: usize,
+) -> String {
+    let mut o = String::new();
+    for (kind, cond) in clauses {
+        let word = match kind {
+            ContractKind::Requires => "requires",
+            ContractKind::Ensures => "ensures",
+            ContractKind::Invariant => "invariant",
+        };
+        o.push_str(&format!(
+            "\n{}{word} {{ {} }}",
+            INDENT.repeat(indent + 1),
+            fmt_expr(cond, 0)
+        ));
+    }
+    if o.is_empty() {
+        o.push(' ');
+    } else {
+        o.push('\n');
+        o.push_str(&INDENT.repeat(indent));
+    }
+    o
+}
+
+/// Loop body, with its leading invariant checks printed as clauses.
+fn fmt_loop_body(b: &Block, indent: usize) -> String {
+    let invariants: Vec<_> = b
+        .stmts
+        .iter()
+        .map_while(crate::desugar::as_contract)
+        .take_while(|(k, _)| *k == ContractKind::Invariant)
+        .collect();
+    let rest = Block {
+        stmts: b.stmts[invariants.len()..].to_vec(),
+        source_lines: Box::default(),
+    };
+    fmt_contracts(invariants.into_iter(), indent) + &fmt_block(&rest, indent)
+}
+
 fn fmt_block(b: &Block, indent: usize) -> String {
     let pad = INDENT.repeat(indent);
     let inner = INDENT.repeat(indent + 1);
@@ -520,9 +576,9 @@ fn fmt_stmt(s: &Stmt, indent: usize) -> String {
         Stmt::While { label, cond, body } => {
             let pref = label.as_ref().map(|l| format!("{l}: ")).unwrap_or_default();
             format!(
-                "{pref}while {} {}",
+                "{pref}while {}{}",
                 fmt_expr(cond, 0),
-                fmt_block(body, indent)
+                fmt_loop_body(body, indent)
             )
         }
         Stmt::For {
@@ -533,14 +589,14 @@ fn fmt_stmt(s: &Stmt, indent: usize) -> String {
             body,
         } => {
             let pref = label.as_ref().map(|l| format!("{l}: ")).unwrap_or_default();
-            let body_s = fmt_block(body, indent);
+            let body_s = fmt_loop_body(body, indent);
             let iter_s = fmt_expr(iter, 0);
             if binders.is_empty() {
-                format!("{pref}for range {iter_s} {body_s}")
+                format!("{pref}for range {iter_s}{body_s}")
             } else {
                 let bs = binders.join(", ");
                 let r = if *is_range { "range " } else { "" };
-                format!("{pref}for {bs} in {r}{iter_s} {body_s}")
+                format!("{pref}for {bs} in {r}{iter_s}{body_s}")
             }
         }
         Stmt::CFor {
@@ -552,11 +608,11 @@ fn fmt_stmt(s: &Stmt, indent: usize) -> String {
         } => {
             let pref = label.as_ref().map(|l| format!("{l}: ")).unwrap_or_default();
             format!(
-                "{pref}for {}; {}; {} {}",
+                "{pref}for {}; {}; {}{}",
                 fmt_stmt(init, 0),
                 fmt_expr(cond, 0),
                 fmt_stmt(post, 0),
-                fmt_block(body, indent)
+                fmt_loop_body(body, indent)
             )
         }
         Stmt::IfLet {
@@ -1028,5 +1084,21 @@ fn main() {
         assert_eq!(once, twice);
         assert!(once.contains("fn(x)"));
         assert!(once.contains("match "));
+    }
+
+    #[test]
+    fn fmt_keeps_contracts_and_methods() {
+        let src = "struct P { n: int }\non P {\nfn up(mut self) -> int requires self.n > 0 ensures result > 1 {\nwhile self.n < 5 invariant self.n > 0 { self.n = self.n + 1 }\nreturn self.n\n}\n}\n";
+        let once = format_program(&parse(src));
+        for want in [
+            "on P {",
+            "requires { self.n > 0 }",
+            "ensures { result > 1 }",
+            "invariant { self.n > 0 }",
+        ] {
+            assert!(once.contains(want), "{once}");
+        }
+        assert!(!once.contains("exit("), "{once}");
+        assert_eq!(once, format_program(&parse(&once)));
     }
 }

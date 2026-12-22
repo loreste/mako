@@ -45,6 +45,7 @@ pub fn desugar(mut program: Program, source_path: Option<&str>) -> Program {
     // Remove cfg-excluded placeholder items.
     kept.retain(|item| !matches!(item, Item::Fn(f) if f.name == "__cfg_excluded__"));
     kept.extend(extras);
+    let kept = kept.into_iter().flat_map(lower_contracts).collect();
     let mut prog = Program { items: kept };
     for item in &mut prog.items {
         match item {
@@ -262,6 +263,161 @@ fn desugar_if_let_expr(expr: &mut Expr) {
 
 /// `on Point { fn distance(self) -> int { … } }` → `fn Point_distance(self: Point, …)`
 /// `on Counter : Adder { fn add… }` → `fn Adder_Counter_add(self: Counter, …)`
+/// Function holding the original body of `f` when it has `ensures`, as
+/// `(receiver type, name)`. Methods must be called as methods, which is what
+/// passes `mut self` by reference on every backend, so the receiver type leads
+/// the name: `Shape_Sq_area` becomes `Sq_Shape_area_ensures_body`.
+pub fn ensures_body(f: &FnDef) -> (Option<&str>, String) {
+    if let Some(TypeExpr::Named(t) | TypeExpr::Generic(t, _)) = f.params.first().map(|p| &p.ty) {
+        if let Some((iface, method)) = f.name.split_once(&format!("{t}_")) {
+            return (Some(t), format!("{iface}{method}_ensures_body"));
+        }
+    }
+    (None, format!("{}_ensures_body", f.name))
+}
+
+fn contract_label(kind: ContractKind) -> &'static str {
+    match kind {
+        ContractKind::Requires => "requires violated",
+        ContractKind::Ensures => "ensures violated",
+        ContractKind::Invariant => "invariant violated",
+    }
+}
+
+/// `if !(cond) { eprintln("requires violated in `f` (line N)"); exit(1) }`
+///
+/// Contracts become plain statements so every backend, the borrow checker, DCE
+/// and import renaming handle them with no contract-specific code.
+fn contract_check(c: &Contract, fn_name: Option<&str>) -> Stmt {
+    let label = contract_label(c.kind);
+    let msg = match fn_name {
+        Some(f) => format!("{label} in `{f}` (line {})", c.line),
+        None => format!("{label} (line {})", c.line),
+    };
+    Stmt::If {
+        init: None,
+        cond: Expr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(c.cond.clone()),
+        },
+        then_block: Block {
+            stmts: vec![
+                Stmt::Expr(call("eprintln", vec![Expr::String(msg)])),
+                Stmt::Expr(call("exit", vec![Expr::Int(1)])),
+            ],
+            source_lines: Box::default(),
+        },
+        else_block: None,
+    }
+}
+
+/// Inverse of `contract_check`: the kind and condition of a lowered contract.
+pub fn as_contract(s: &Stmt) -> Option<(ContractKind, &Expr)> {
+    let Stmt::If {
+        init: None,
+        cond: Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        },
+        then_block,
+        else_block: None,
+    } = s
+    else {
+        return None;
+    };
+    let [Stmt::Expr(Expr::Call { args, .. }), Stmt::Expr(exit)] = then_block.stmts.as_slice()
+    else {
+        return None;
+    };
+    let [Expr::String(msg)] = args.as_slice() else {
+        return None;
+    };
+    if *exit != call("exit", vec![Expr::Int(1)]) {
+        return None;
+    }
+    [
+        ContractKind::Requires,
+        ContractKind::Ensures,
+        ContractKind::Invariant,
+    ]
+    .into_iter()
+    .find(|k| msg.starts_with(contract_label(*k)))
+    .map(|k| (k, expr.as_ref()))
+}
+
+pub fn prepend_checks(body: &mut Block, contracts: &[Contract], fn_name: Option<&str>) {
+    if contracts.is_empty() {
+        return;
+    }
+    let mut lines: Vec<usize> = contracts.iter().map(|c| c.line).collect();
+    lines.extend((0..body.stmts.len()).map(|i| body.line_of(i)));
+    let checks = contracts.iter().map(|c| contract_check(c, fn_name));
+    body.stmts.splice(0..0, checks);
+    body.source_lines = lines.into_boxed_slice();
+}
+
+/// `requires` is checked on entry. With `ensures`, the original body moves to
+/// `f_ensures_body` and `f` becomes a wrapper, so every exit path (`return`,
+/// `?`, `defer`, trailing expression) goes through one check.
+fn lower_contracts(item: Item) -> Vec<Item> {
+    let Item::Fn(mut f) = item else {
+        return vec![item];
+    };
+    let (requires, ensures): (Vec<_>, Vec<_>) = std::mem::take(&mut f.contracts)
+        .into_iter()
+        .partition(|c| c.kind == ContractKind::Requires);
+    let name = f.name.clone();
+    if ensures.is_empty() {
+        prepend_checks(&mut f.body, &requires, Some(&name));
+        return vec![Item::Fn(f)];
+    }
+
+    let mut inner = f.clone();
+    let (receiver, short) = ensures_body(&f);
+    inner.name = receiver.map_or(short.clone(), |t| format!("{t}_{short}"));
+    inner.exported = false;
+    inner.is_live = false;
+
+    let mut args: Vec<Expr> = f
+        .params
+        .iter()
+        .map(|p| Expr::Ident(p.name.clone()))
+        .collect();
+    // Methods must be called as methods: that is what passes `mut self` by
+    // reference on every backend.
+    let body_call = match receiver {
+        Some(_) => Expr::Method {
+            receiver: Box::new(args.remove(0)),
+            method: short,
+            args,
+        },
+        None => call(&inner.name, args),
+    };
+    let returns = f.ret.as_ref().is_some_and(|t| *t != TypeExpr::Named("void".into()));
+    let line = ensures[0].line;
+    let mut stmts = vec![if returns {
+        Stmt::Let {
+            name: "result".into(),
+            mutable: false,
+            ownership: Ownership::None,
+            ty: None,
+            init: body_call,
+        }
+    } else {
+        Stmt::Expr(body_call)
+    }];
+    stmts.extend(ensures.iter().map(|c| contract_check(c, Some(&name))));
+    if returns {
+        stmts.push(Stmt::Return(Some(Expr::Ident("result".into()))));
+    }
+    f.body = Block {
+        source_lines: vec![line; stmts.len()].into_boxed_slice(),
+        stmts,
+    };
+    prepend_checks(&mut f.body, &requires, Some(&name));
+    vec![Item::Fn(f), Item::Fn(inner)]
+}
+
 fn expand_on(on: OnDef) -> Vec<Item> {
     let mut items = Vec::new();
     // For generic on-blocks, self type is Generic(ty, params) not Named(ty).

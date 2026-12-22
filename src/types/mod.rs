@@ -16463,16 +16463,6 @@ impl TypeChecker {
         for (p, ty) in f.params.iter().zip(params) {
             self.define(&p.name, ty, p.mutable);
         }
-        // Verify prove contracts are bool expressions.
-        for contract in &f.contracts {
-            let ct = self.check_expr(contract)?;
-            if ct != Type::Bool {
-                return Err(TypeError::new(format!(
-                    "prove contract must be bool, got {}",
-                    ct.display()
-                )));
-            }
-        }
         let stmts = &f.body.stmts;
         let ret_void = self.current_ret == Type::Void;
         // A non-void function is satisfied by a top-level `return`, a trailing
@@ -17356,6 +17346,12 @@ impl TypeChecker {
                     )));
                 }
                 Ok(())
+            }
+            Stmt::If { cond: Expr::Unary { expr, .. }, .. }
+                if crate::desugar::as_contract(stmt).is_some()
+                    && self.check_expr(expr)? != Type::Bool =>
+            {
+                Err(TypeError::new("contract must be bool"))
             }
             Stmt::If {
                 init,

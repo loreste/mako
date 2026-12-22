@@ -682,18 +682,46 @@ fn add(a: int, b: int) -> int {
 compiler AST for hot-reload work. Full runtime hot-swap behavior is not part of
 the current stable contract.
 
-Functions may include one or more `prove` clauses before the body:
+#### Contracts
+
+Functions may state contracts before the body, and `while` / C-style `for` loops
+may state invariants:
 
 ```mko
-fn checked(n: int) -> int
-prove n > 0
+fn find(a: []int, x: int) -> int
+    ensures result >= -1 && result < len(a)
 {
-    return n
+    let mut i = 0
+    while i < len(a)
+        invariant i >= 0
+    {
+        if a[i] == x { return i }
+        i = i + 1
+    }
+    return -1
 }
 ```
 
-Each `prove` expression must type-check as `bool`. The C backend currently emits
-an entry assertion for accepted contracts.
+| Clause | Checked | Notes |
+|---|---|---|
+| `requires cond` | on entry | `prove cond` is the older spelling |
+| `ensures cond` | on every normal return, including `?` | `result` is the return value; parameters have their value at exit |
+| `invariant cond` | at the top of every iteration | |
+
+Each condition must be `bool`; `requires { cond }` is also accepted. The words
+are contextual and remain usable as names. On every backend a violated contract
+prints the clause, function and line to stderr and exits with status 1.
+Contracts are not allowed on `const fn`; `ensures` is not allowed on variadic
+functions.
+
+`mako prove file.mko` proves contracts, index and slice bounds, nonzero divisors
+and `assert`s for all inputs, using the z3 solver (which must be on `PATH`). It
+exits nonzero unless everything in the file is proved. Calls assume the callee's
+`ensures` and must establish its `requires`; loops know only their `invariant`s
+about variables they change. `int` is 64-bit and wraps. Slice contents, floats
+and narrow integers are treated as unknown, and functions using closures,
+`defer`, `share`, `select` or concurrency are reported as not analyzed. The
+prover is not itself verified and does not remove any runtime check.
 
 #### Type parameters and bounds (0.1.9)
 

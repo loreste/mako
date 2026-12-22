@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Contracts: `requires`, `ensures`, `invariant`, and `mako prove`
+
+- Functions take `requires` / `ensures` clauses and loops take `invariant`.
+  Violations exit with status 1 and name the clause, function and line.
+- `mako prove file.mko` proves contracts, index/slice bounds and nonzero
+  divisors for all inputs with z3, and prints counterexamples.
+- **Fixed:** the native backend silently ignored `prove` clauses; only the C
+  backend checked them. `prove` is now another spelling of `requires`, enforced
+  on every backend.
+
 ### Self-hosting: simple if/else statement emission (print-arms simple if/else)
 
 The stage-1 native machine-code emission path now supports a slightly wider

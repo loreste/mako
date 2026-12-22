@@ -524,15 +524,16 @@ fn area(w: int, h: int) -> int {
 `void` / omitted return: procedure. Missing return on a non-void function is a
 type error (`examples/bad/missing_return.mko`).
 
-`prove` clauses before a function body declare checked entry contracts. They
-must be `bool` expressions; accepted contracts are emitted as C backend entry
-assertions.
+`requires` and `ensures` clauses before a function body declare contracts, and
+`invariant` does the same for loops. They are checked at run time on every
+backend; `mako prove file.mko` proves them, and index bounds, for all inputs
+(needs `z3`).
 
 ```mko
-fn positive(n: int) -> int
-prove n > 0
+fn at(a: []int, i: int) -> int
+    requires i >= 0 && i < len(a)
 {
-    return n
+    return a[i]
 }
 ```
 

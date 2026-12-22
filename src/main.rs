@@ -27,6 +27,7 @@ mod shutdown;
 mod tooling;
 mod types;
 mod unicode17_data;
+mod verify;
 
 use clap::{CommandFactory, FromArgMatches, Parser as ClapParser, Subcommand, ValueEnum};
 use std::fs;
@@ -212,6 +213,11 @@ enum Commands {
         /// Scaffold an HTTP JSON API service (main + README)
         #[arg(long, default_value_t = false)]
         backend: bool,
+    },
+    /// Prove contracts, index bounds and division safe for all inputs (needs z3)
+    Prove {
+        /// Source file
+        file: PathBuf,
     },
     /// Lex, parse, and typecheck a .mko file (or all workspace members)
     Check {
@@ -1330,6 +1336,17 @@ fn run(cli: Cli) -> Result<(), ()> {
                 cmd_init_backend(&path, name.as_deref())
             } else {
                 cmd_init(&path, name.as_deref())
+            }
+        }
+        Commands::Prove { file } => {
+            let program = tooling::check_file(&file)?;
+            let (report, ok) = verify::prove(&file.display().to_string(), &program)
+                .map_err(|e| emit_plain_error(&e))?;
+            print!("{report}");
+            if ok {
+                Ok(())
+            } else {
+                Err(())
             }
         }
         Commands::Check {

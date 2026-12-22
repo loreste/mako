@@ -45,11 +45,19 @@ pub fn collect_mako_files(path: &Path) -> Vec<PathBuf> {
     out
 }
 
-pub fn parse_file(path: &Path) -> Result<Program, String> {
+/// The program as written, before desugaring (for the formatter).
+fn parse_source(path: &Path) -> Result<Program, String> {
     let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let tokens = Lexer::new(&src).tokenize().map_err(|e| format!("{e}"))?;
-    let program = Parser::new(tokens).parse().map_err(|e| format!("{e}"))?;
-    Ok(desugar::desugar(program, None))
+    let mut program = Parser::new(tokens).parse().map_err(|e| format!("{e}"))?;
+    program
+        .items
+        .retain(|item| !matches!(item, Item::Fn(f) if f.name == "__cfg_excluded__"));
+    Ok(program)
+}
+
+pub fn parse_file(path: &Path) -> Result<Program, String> {
+    Ok(desugar::desugar(parse_source(path)?, None))
 }
 
 pub fn check_file(path: &Path) -> Result<Program, ()> {
@@ -519,7 +527,7 @@ pub fn run_fmt(path: &Path, opts: FmtOptions) -> Result<(), ()> {
         let original = fs::read_to_string(f).map_err(|e| {
             eprintln!("mako fmt: read {}: {e}", f.display());
         })?;
-        let program = parse_file(f).map_err(|e| {
+        let program = parse_source(f).map_err(|e| {
             eprintln!("mako fmt: parse {}: {e}", f.display());
         })?;
         let formatted = crate::fmt::format_program(&program);
@@ -4771,7 +4779,7 @@ fn main() { let _ = bad(1) }\n",
         let (ok, report) = check_file_json_report(&path);
         let _ = fs::remove_file(&path);
         assert!(!ok);
-        assert!(report.contains("prove contract must be bool"), "{report}");
+        assert!(report.contains("contract must be bool"), "{report}");
     }
 
     #[test]

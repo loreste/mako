@@ -297,6 +297,11 @@ impl Parser {
                 // Go-style: Capitalized names are exported; `export` forces it.
                 f.exported = exported || is_exported_name(&f.name);
                 f.is_const = is_const_fn;
+                if is_const_fn && !f.contracts.is_empty() {
+                    return Err(self.err(
+                        "`const fn` cannot have contracts: its body runs at compile time".into(),
+                    ));
+                }
                 f.is_live = is_live_fn;
                 f.no_alloc = no_alloc;
                 f.stability = stability;
@@ -1140,6 +1145,7 @@ impl Parser {
             self.bump();
             Some(self.parse_type()?)
         } else if !matches!(self.peek_kind(), TokenKind::LBrace | TokenKind::Eof)
+            && !self.at_contract_kw(&["requires", "prove", "ensures"])
             && matches!(
                 self.peek_kind(),
                 TokenKind::Ident(_)
@@ -1180,11 +1186,17 @@ impl Parser {
                 }
             }
         }
-        // Parse `prove` contract clauses before the body.
-        let mut contracts = Vec::new();
-        while matches!(self.peek_kind(), TokenKind::Ident(ref s) if s == "prove") {
-            self.bump();
-            contracts.push(self.parse_expr()?);
+        let contracts = self.parse_contracts(&["requires", "prove", "ensures"])?;
+        if contracts.iter().any(|c| c.kind == ContractKind::Ensures) {
+            if params.iter().any(|p| p.name == "result") {
+                return Err(self.err(
+                    "`ensures` uses `result` for the return value; rename the `result` parameter"
+                        .into(),
+                ));
+            }
+            if params.iter().any(|p| p.variadic) {
+                return Err(self.err("`ensures` is not supported on variadic functions".into()));
+            }
         }
         let body = self.parse_block()?;
         // Go receiver → `Type_method` so `p.distance()` resolves like free methods
@@ -3415,10 +3427,53 @@ impl Parser {
     ///   `for range s { ... }`
     /// Legacy:
     ///   `for i in n` / `for v in arr`
+    /// At a contextual contract keyword. A following `:`, `.`, `,` or `)` means
+    /// it is an ordinary name.
+    fn at_contract_kw(&self, words: &[&str]) -> bool {
+        matches!(self.peek_kind(), TokenKind::Ident(s) if words.contains(&s.as_str()))
+            && !matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::Colon | TokenKind::Dot | TokenKind::Comma | TokenKind::RParen)
+            )
+    }
+
+    /// Contract clauses: `requires expr` or `requires { expr }`, repeated.
+    fn parse_contracts(&mut self, words: &[&str]) -> Result<Vec<Contract>, ParseError> {
+        let mut out = Vec::new();
+        while self.at_contract_kw(words) {
+            let kind = match self.peek_kind() {
+                TokenKind::Ident(s) if s == "ensures" => ContractKind::Ensures,
+                TokenKind::Ident(s) if s == "invariant" => ContractKind::Invariant,
+                _ => ContractKind::Requires,
+            };
+            let line = self.peek().line;
+            self.bump();
+            let cond = if matches!(self.peek_kind(), TokenKind::LBrace) {
+                self.bump();
+                let e = self.parse_expr()?;
+                self.expect(TokenKind::RBrace)?;
+                e
+            } else {
+                self.parse_header_expr()?
+            };
+            out.push(Contract { kind, cond, line });
+        }
+        Ok(out)
+    }
+
+    /// Loop body with optional `invariant` clauses, checked at the top of every
+    /// iteration.
+    fn parse_loop_body(&mut self) -> Result<Block, ParseError> {
+        let invariants = self.parse_contracts(&["invariant"])?;
+        let mut body = self.parse_block()?;
+        crate::desugar::prepend_checks(&mut body, &invariants, None);
+        Ok(body)
+    }
+
     fn parse_while(&mut self, label: Option<String>) -> Result<Stmt, ParseError> {
         self.bump(); // while
         let cond = self.parse_header_expr()?;
-        let body = self.parse_block()?;
+        let body = self.parse_loop_body()?;
         Ok(Stmt::While { label, cond, body })
     }
 
@@ -3454,7 +3509,7 @@ impl Parser {
         self.bump(); // for
                      // `for { ... }` — infinite loop (Go form) → `while true`.
         if matches!(self.peek_kind(), TokenKind::LBrace) {
-            let body = self.parse_block()?;
+            let body = self.parse_loop_body()?;
             return Ok(Stmt::While {
                 label,
                 cond: Expr::Bool(true),
@@ -3468,7 +3523,7 @@ impl Parser {
             let cond = self.parse_expr()?;
             self.expect(TokenKind::Semicolon)?;
             let post = self.parse_simple_post()?;
-            let body = self.parse_block()?;
+            let body = self.parse_loop_body()?;
             return Ok(Stmt::CFor {
                 label,
                 init: Box::new(init),
@@ -3481,7 +3536,7 @@ impl Parser {
         if matches!(self.peek_kind(), TokenKind::Range) {
             self.bump();
             let iter = self.parse_header_expr()?;
-            let body = self.parse_block()?;
+            let body = self.parse_loop_body()?;
             return Ok(Stmt::For {
                 label,
                 binders: vec![],
@@ -3493,7 +3548,7 @@ impl Parser {
         // `for cond { ... }` — while-style loop (no `in` before the block).
         if !self.has_in_before_block() {
             let cond = self.parse_header_expr()?;
-            let body = self.parse_block()?;
+            let body = self.parse_loop_body()?;
             return Ok(Stmt::While { label, cond, body });
         }
         let mut binders = vec![self.expect_binder()?];
@@ -3515,7 +3570,7 @@ impl Parser {
             return Err(self.err("two binders require `range` (e.g. `for i, v in range s`)".into()));
         }
         let iter = self.parse_header_expr()?;
-        let body = self.parse_block()?;
+        let body = self.parse_loop_body()?;
         Ok(Stmt::For {
             label,
             binders,

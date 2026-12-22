@@ -1,0 +1,118 @@
+// `mako prove examples/verify/proved.mko` proves everything here.
+struct Ring { cap: int, head: int, buf: []int }
+
+on Ring {
+    fn peek(self) -> int
+        requires self.head >= 0 && self.head < len(self.buf)
+    {
+        return self.buf[self.head]
+    }
+
+    fn rewind(mut self)
+        requires len(self.buf) > 0
+        ensures self.head == 0
+        ensures len(self.buf) > 0
+    {
+        self.head = 0
+        self.buf = append(self.buf, 1)
+    }
+}
+
+// No runtime bounds check in here: `requires` is what makes it safe.
+fn at(a: []int, i: int) -> int
+    requires { i >= 0 && i < len(a) }
+{
+    let mut v = 0
+    unsafe { v = a[i] }
+    return v
+}
+
+fn clamp(n: int, lo: int, hi: int) -> int
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+{
+    if n < lo { return lo }
+    if n > hi { return hi }
+    n
+}
+
+fn pick(a: []int, n: int) -> int
+    requires len(a) > 0
+{
+    return at(a, clamp(n, 0, len(a) - 1))
+}
+
+fn sum(a: []int) -> int {
+    let mut i = 0
+    let mut t = 0
+    while i < len(a)
+        invariant i >= 0
+    {
+        t = t + at(a, i)
+        i = i + 1
+    }
+    return t
+}
+
+fn sum_range(a: []int) -> int {
+    let mut t = 0
+    for i in range a { t = t + a[i] }
+    for i, v in range a { t = t + a[i] + v }
+    return t
+}
+
+fn find(a: []int, x: int) -> int
+    ensures result >= -1 && result < len(a)
+{
+    let mut i = 0
+    while i < len(a)
+        invariant i >= 0
+    {
+        if a[i] == x { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn bsearch(a: []int, x: int) -> int
+    ensures result >= -1 && result < len(a)
+{
+    let mut lo = 0
+    let mut hi = len(a)
+    while lo < hi
+        invariant lo >= 0
+        invariant hi <= len(a)
+        invariant lo <= hi
+    {
+        let mid = lo + (hi - lo) / 2
+        if a[mid] == x { return mid }
+        if a[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    return -1
+}
+
+fn average(a: []int) -> int {
+    if len(a) == 0 { return 0 }
+    return sum(a) / len(a)
+}
+
+fn middle(a: []int) -> int
+    requires len(a) >= 2
+    ensures result == len(a) - 2
+{
+    return len(a[1:len(a) - 1])
+}
+
+fn main() {
+    let xs = [3, 1, 4]
+    print(pick(xs, 99))
+    print(average(xs))
+    print(bsearch([1, 3, 5], 5))
+    let mut r = Ring { cap: 4, head: 2, buf: [1, 2, 3] }
+    print(r.peek())
+    r.rewind()
+    print(r.peek())
+    print(middle(xs))
+    print(find(xs, 4))
+    print(sum_range(xs))
+}
