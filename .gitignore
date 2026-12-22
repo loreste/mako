@@ -25,6 +25,11 @@
 /owning_struct_param_borrow_test
 /pg_server
 /nested_index_read
+/leak_crew_str1
+/tmpwc4jy0i2
+fsig
+sctp_api_test
+test_live
 
 # Debug symbol bundles
 *.dSYM/
@@ -38,6 +43,9 @@ graphify-out/
 # Website (deployed separately, not part of public repo)
 /website/
 
+# Worktree cache dirs
+.worktrees/
+
 # Local agent / editor state and build-assistant docs — never commit these.
 # They describe how the project is worked on, not the product, and stay local.
 .claude/
@@ -48,7 +56,6 @@ AGENTS.md
 .grok/
 .idea/
 *.local.md
-AGENTS.md
 Agents.md
 agents.md
 AGENTS.local.md
@@ -73,8 +80,3 @@ runtime/third_party/quiche/bin/
 
 # OS files
 .DS_Store
-
-# Lock files (mako.lock is committed intentionally; Cargo.lock too)
-fsig
-sctp_api_test
-test_live
