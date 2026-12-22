@@ -32,14 +32,14 @@
       "area": "string conversion, concat, and length",
       "max_ratio_vs_rust": 2.5,
       "strict_rust_claim": false,
-      "note": "RC string ops are allocation-heavy; CI shared runners add 30-80% jitter. Typically ~1.3\u00d7 on a quiet host."
+      "note": "RC string ops are allocation-heavy; CI shared runners add 30-80% jitter. Typically ~1.3× on a quiet host."
     },
     {
       "name": "chan50k",
       "area": "bounded channel send and recv",
       "max_ratio_vs_rust": 2.0,
       "strict_rust_claim": false,
-      "note": "Uncontended same-thread ping-pong. Typically ~1.2\u00d7 Rust on a quiet host. CI scheduling noise causes 1.5-1.8\u00d7 spikes."
+      "note": "Uncontended same-thread ping-pong. Typically ~1.2× Rust on a quiet host. CI scheduling noise causes 1.5-1.8× spikes."
     },
     {
       "name": "actor200k",
@@ -47,6 +47,13 @@
       "max_ratio_vs_rust": 5.0,
       "strict_rust_claim": false,
       "note": "Cross-thread actor vs Rust sync_channel(64). Typically ~1.1x on quiet hosts; CI cross-thread scheduling adds 2-4x jitter."
+    },
+    {
+      "name": "closure_env_create",
+      "area": "capturing-closure creation (env box + refcount per closure)",
+      "max_ratio_vs_rust": 30.0,
+      "strict_rust_claim": false,
+      "note": "Rust lowers captures to zero-alloc fn-pointers; Mako allocates an env box + refcount per closure creation (measured ~20x on a quiet host). Regression budget only — not a Rust-parity claim. See docs/SPEED.md."
     }
   ],
   "parser_hot_paths": [

@@ -107,6 +107,17 @@ fn bench_actor() -> i64 {
     black_box(h.join().unwrap())
 }
 
+fn bench_closure() -> i64 {
+    let n = opaque_add(1_000_000, 0);
+    let a = black_box(42i64);
+    let mut acc = 0i64;
+    for _ in 0..n {
+        let f = |x: i64| x + a;
+        acc += f(black_box(1i64));
+    }
+    black_box(acc)
+}
+
 fn main() {
     let _ = bench_fib();
     let _ = bench_struct();
@@ -115,6 +126,7 @@ fn main() {
     let _ = bench_strings();
     let _ = bench_channels();
     let _ = bench_actor();
+    let _ = bench_closure();
 
     let t0 = Instant::now();
     let f = bench_fib();
@@ -131,6 +143,8 @@ fn main() {
     let t6 = Instant::now();
     let ac = bench_actor();
     let t7 = Instant::now();
+    let cl = bench_closure();
+    let t8 = Instant::now();
 
     println!("lang");
     println!("rust");
@@ -155,4 +169,7 @@ fn main() {
     println!("actor200k");
     println!("{ac}");
     println!("{}", t7.duration_since(t6).as_nanos());
+    println!("closure_env_create");
+    println!("{cl}");
+    println!("{}", t8.duration_since(t7).as_nanos());
 }

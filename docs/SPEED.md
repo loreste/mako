@@ -93,7 +93,7 @@ storage. The full suite passes under AddressSanitizer (within safe Makori code;
 `unsafe` blocks and FFI remain outside this guarantee). Free is cold
 (`MAKO_UNLIKELY`); stack lits and zero-copy string compares never malloc.
 
-Capturing closures (env boxes) stay residual until they can pay for themselves.
+Capturing closures (env boxes) stay residual until they can pay for themselves. Measured on a quiet host: ~17.4× vs Rust on `closure_env_create` (`examples/bench/micro.mko`, ~8.0 ms vs ~0.46 ms for 1M create-and-call; Rust lowers captures to zero-alloc fn pointers while Mako allocates an env box + refcount per closure creation). Non-strict regression budget in `benchmarks/performance-contract.json` — not a faster-than-Rust claim.
 
 ### Portable timeouts (runtime trust seed)
 
