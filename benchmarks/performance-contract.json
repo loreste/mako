@@ -50,10 +50,10 @@
     },
     {
       "name": "closure_env_create",
-      "area": "capturing-closure creation (env box + refcount per closure)",
-      "max_ratio_vs_rust": 30.0,
+      "area": "capturing-closure creation (stack-allocated envs for non-escaping POD captures; heap path otherwise)",
+      "max_ratio_vs_rust": 2.0,
       "strict_rust_claim": false,
-      "note": "Rust lowers captures to zero-alloc fn-pointers; Mako allocates an env box + refcount per closure creation (measured ~20x on a quiet host). Regression budget only — not a Rust-parity claim. See docs/SPEED.md."
+      "note": "Resolved for POD immutable captures — non-escaping closures now stack-allocate their env (measured ~0.5x on a quiet host, faster than Rust). Rust lowers captures to zero-alloc fn-pointers; Mako now matches that shape when the closure does not escape. Heap path remains for escaping/allocating/mutated captures. Regression budget only — not a parity claim."
     }
   ],
   "parser_hot_paths": [

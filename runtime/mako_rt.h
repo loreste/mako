@@ -509,6 +509,34 @@ static inline MakoFn mako_fn_closure(void *fn, void *env, void (*drop_env)(void 
     return f;
 }
 
+/* Inline-refs closure constructor (compiler-generated envs).
+ * env is the single heap block produced by the codegen: the first field is
+ * `atomic_uint env_refs`. The caller initializes `env_refs` to 1 before
+ * calling this, so neither this function nor mako_fn_drop mallocs/frees the
+ * refcount separately — one allocation per closure instead of two.
+ * mako_fn_drop detects the inline refs (env_refs == env) and leaves the
+ * free to the generated drop_env. */
+static inline MakoFn mako_fn_closure_inline(void *fn, void *env, void (*drop_env)(void *)) {
+    MakoFn f;
+    f.fn = fn;
+    f.env = env;
+    f.drop_env = drop_env;
+    f.env_refs = (atomic_uint *)env;
+    return f;
+}
+
+/* Stack-allocated env closure constructor (non-escaping POD captures).
+ * env points at a function-scope struct; no heap, no refcount, no drop helper.
+ * The caller guarantees the env does not outlive the frame. */
+static inline MakoFn mako_fn_closure_stack(void *fn, void *env) {
+    MakoFn f;
+    f.fn = fn;
+    f.env = env;
+    f.drop_env = NULL;
+    f.env_refs = NULL;
+    return f;
+}
+
 static inline MakoFn mako_fn_clone(MakoFn f) {
     if (f.env && f.env_refs) {
         unsigned old = atomic_load_explicit(f.env_refs, memory_order_relaxed);
@@ -531,7 +559,12 @@ static inline void mako_fn_drop(MakoFn *f) {
             } else {
                 free(f->env);
             }
-            free(f->env_refs);
+            /* Inline-refs envs: the refcount lives at the head of the env
+             * block, freed with it by the generated drop_env. Only free a
+             * separately-allocated refcount. */
+            if (f->env_refs != f->env) {
+                free(f->env_refs);
+            }
         }
         f->env = NULL;
     }

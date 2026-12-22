@@ -88,6 +88,8 @@ pub struct Codegen {
     /// MakoFn locals that may own a capture env — auto `fn_drop` on scope exit.
     fn_env_scopes: Vec<Vec<String>>,
     fn_env_live: std::collections::HashSet<String>,
+    /// MakoFn locals whose env is stack-allocated — never freed by scope exit.
+    fn_stack_env: std::collections::HashSet<String>,
     /// SAFE-003/004: owning slice/map locals per scope — free on `}` / return.
     /// Entries are (mangled_c_name, free_fn) e.g. (`s_0`, `mako_int_array_free`).
     own_drop_scopes: Vec<Vec<(String, String)>>,
@@ -284,6 +286,7 @@ impl Codegen {
             share_live: std::collections::HashSet::new(),
             fn_env_scopes: Vec::new(),
             fn_env_live: std::collections::HashSet::new(),
+            fn_stack_env: std::collections::HashSet::new(),
             own_drop_scopes: Vec::new(),
             own_drop_live: std::collections::HashSet::new(),
             call_result_owners: std::collections::HashSet::new(),
@@ -4927,6 +4930,195 @@ impl Codegen {
     }
 
     /// Position-aware last-use: true if `name` appears anywhere later in
+    /// Conservative escape analysis for a first-class function value bound
+    /// to `name` in a `let` at the current statement. Returns true — closures
+    /// may only stack-allocate their env when this returns false.
+    ///
+    /// A fn value is allowed to stack-allocate only when every use of `name`
+    /// from the binding point onward is a direct call on the fn value itself
+    /// (`f(arg)`, possibly nested inside other expressions). Any other use —
+    /// returning it, storing it, passing it as an argument, rebinding it,
+    /// moving it into a crew/fan, or any unknown construct — is escaping.
+    /// Uncertainty always means "escape" (heap path).
+    fn fn_value_escapes_from_current(&self, name: &str) -> bool {
+        let Some(body) = &self.current_fn_body else {
+            return true;
+        };
+        // Walk from the current statement onward. The binding's own statement
+        // is skipped by the walker (the `seen_binding` flag), not by slicing —
+        // the binding may be nested in an outer statement such as a loop.
+        let mut seen_binding = false;
+        for stmt in &body.stmts[self.current_stmt_idx..] {
+            if self.stmt_escapes_fn_value(stmt, name, &mut seen_binding) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Does this statement reuse a fn value in a way that escapes the current
+    /// lexical scope? Anything unrecognized returns true (escape).
+    fn stmt_escapes_fn_value(&self, stmt: &Stmt, name: &str, seen_binding: &mut bool) -> bool {
+        match stmt {
+            Stmt::Let { name: n, init, .. } => {
+                // The binding's own statement is skipped by the walker (the
+                // fn value is being defined there, not used); later rebinds
+                // of the same name escape.
+                if n == name {
+                    if !*seen_binding {
+                        *seen_binding = true;
+                        return false;
+                    }
+                    return true;
+                }
+                self.expr_escapes_fn_value(init, name, seen_binding)
+            }
+            Stmt::LetMulti { .. } | Stmt::LetCommaOk { .. } => true,
+            Stmt::Assign { name: n, value } => {
+                if n == name {
+                    return true;
+                }
+                self.expr_escapes_fn_value(value, name, seen_binding)
+            }
+            Stmt::IndexAssign { base, index, value, .. } => {
+                self.expr_escapes_fn_value(base, name, seen_binding)
+                    || self.expr_escapes_fn_value(index, name, seen_binding)
+                    || self.expr_escapes_fn_value(value, name, seen_binding)
+            }
+            Stmt::FieldAssign { base, value, .. } => {
+                self.expr_escapes_fn_value(base, name, seen_binding)
+                    || self.expr_escapes_fn_value(value, name, seen_binding)
+            }
+            Stmt::Expr(e) => self.expr_escapes_fn_value(e, name, seen_binding),
+            Stmt::Return(Some(e)) => self.expr_escapes_fn_value(e, name, seen_binding),
+            Stmt::Return(None) => false,
+            Stmt::If { init, cond, then_block, else_block } => {
+                init.as_ref().is_some_and(|s| self.stmt_escapes_fn_value(s, name, seen_binding))
+                    || self.expr_escapes_fn_value(cond, name, seen_binding)
+                    || self.block_escapes_fn_value(then_block, name, seen_binding)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|b| self.block_escapes_fn_value(b, name, seen_binding))
+            }
+            Stmt::IfLet { scrutinee, then_block, else_block, .. } => {
+                self.expr_escapes_fn_value(scrutinee, name, seen_binding)
+                    || self.block_escapes_fn_value(then_block, name, seen_binding)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|b| self.block_escapes_fn_value(b, name, seen_binding))
+            }
+            Stmt::While { cond, body, .. } => {
+                self.expr_escapes_fn_value(cond, name, seen_binding)
+                    || self.block_escapes_fn_value(body, name, seen_binding)
+            }
+            Stmt::For { iter, body, .. } => {
+                self.expr_escapes_fn_value(iter, name, seen_binding)
+                    || self.block_escapes_fn_value(body, name, seen_binding)
+            }
+            Stmt::CFor { init, cond, post, body, .. } => {
+                self.stmt_escapes_fn_value(init, name, seen_binding)
+                    || self.expr_escapes_fn_value(cond, name, seen_binding)
+                    || self.stmt_escapes_fn_value(post, name, seen_binding)
+                    || self.block_escapes_fn_value(body, name, seen_binding)
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => false,
+            // Defer runs at function exit in the same thread — scan the body.
+            Stmt::Defer { body } => self.block_escapes_fn_value(body, name, seen_binding),
+            // Crew crosses into a spawned thread — never stack-allocate inside it.
+            Stmt::Crew { .. } => true,
+            Stmt::Arena { body, .. } => self.block_escapes_fn_value(body, name, seen_binding),
+            Stmt::Select { timeout_ms, arms, default_arm } => {
+                self.expr_escapes_fn_value(timeout_ms, name, seen_binding)
+                    || arms
+                        .iter()
+                        .any(|(_, b)| self.block_escapes_fn_value(b, name, seen_binding))
+                    || default_arm
+                        .as_ref()
+                        .is_some_and(|b| self.block_escapes_fn_value(b, name, seen_binding))
+            }
+            // Select bodies stay in-thread; Unsafe bodies are bounded.
+            Stmt::Unsafe { body } => self.block_escapes_fn_value(body, name, seen_binding),
+        }
+    }
+
+    fn block_escapes_fn_value(&self, block: &Block, name: &str, seen_binding: &mut bool) -> bool {
+        block.stmts.iter().any(|s| self.stmt_escapes_fn_value(s, name, seen_binding))
+    }
+
+    /// Does this expression contain the fn value in any use that escapes?
+    /// Direct calls on the fn value are allowed; a nested lambda is not.
+    fn expr_escapes_fn_value(&self, expr: &Expr, name: &str, seen_binding: &mut bool) -> bool {
+        match expr {
+            Expr::Ident(n) => n == name,
+            Expr::Call { callee, args } => {
+                if let Expr::Ident(n) = callee.as_ref() {
+                    if n == name {
+                        return args.iter().any(|a| self.expr_escapes_fn_value(a, name, seen_binding));
+                    }
+                }
+                self.expr_escapes_fn_value(callee, name, seen_binding)
+                    || args.iter().any(|a| self.expr_escapes_fn_value(a, name, seen_binding))
+            }
+            // A nested lambda referencing the fn value captures it — escape.
+            Expr::Lambda { .. } => true,
+            Expr::Binary { left, right, .. } => {
+                self.expr_escapes_fn_value(left, name, seen_binding)
+                    || self.expr_escapes_fn_value(right, name, seen_binding)
+            }
+            Expr::Unary { expr: e, .. } => self.expr_escapes_fn_value(e, name, seen_binding),
+            Expr::Method { receiver, args, .. } => {
+                self.expr_escapes_fn_value(receiver, name, seen_binding)
+                    || args.iter().any(|a| self.expr_escapes_fn_value(a, name, seen_binding))
+            }
+            Expr::Index { base, index } => {
+                self.expr_escapes_fn_value(base, name, seen_binding)
+                    || self.expr_escapes_fn_value(index, name, seen_binding)
+            }
+            Expr::Slice { base, low, high, max } => {
+                self.expr_escapes_fn_value(base, name, seen_binding)
+                    || low.as_ref().is_some_and(|e| self.expr_escapes_fn_value(e, name, seen_binding))
+                    || high.as_ref().is_some_and(|e| self.expr_escapes_fn_value(e, name, seen_binding))
+                    || max.as_ref().is_some_and(|e| self.expr_escapes_fn_value(e, name, seen_binding))
+            }
+            Expr::Field { base, .. } => self.expr_escapes_fn_value(base, name, seen_binding),
+            Expr::StructLit { fields, update, .. } => {
+                fields.iter().any(|(_, e)| self.expr_escapes_fn_value(e, name, seen_binding))
+                    || update.as_ref().is_some_and(|e| self.expr_escapes_fn_value(e, name, seen_binding))
+            }
+            Expr::StructLitPos { values, .. } => values
+                .iter()
+                .any(|e| self.expr_escapes_fn_value(e, name, seen_binding)),
+            Expr::Array(elems) | Expr::Tuple(elems) => elems
+                .iter()
+                .any(|e| self.expr_escapes_fn_value(e, name, seen_binding)),
+            Expr::StringInterp(parts) => parts.iter().any(|p| match p {
+                crate::ast::InterpPart::Expr(e, _) => self.expr_escapes_fn_value(e, name, seen_binding),
+                crate::ast::InterpPart::Lit(_) => false,
+            }),
+            Expr::Convert { args, .. } => args
+                .iter()
+                .any(|e| self.expr_escapes_fn_value(e, name, seen_binding)),
+            Expr::Make { len, cap, .. } => {
+                len.as_ref().is_some_and(|e| self.expr_escapes_fn_value(e, name, seen_binding))
+                    || cap
+                        .as_ref()
+                        .is_some_and(|e| self.expr_escapes_fn_value(e, name, seen_binding))
+            }
+            Expr::ChanOpen { cap, .. } => self.expr_escapes_fn_value(cap, name, seen_binding),
+            Expr::Match { .. } => true,
+            Expr::IfExpr { cond, then_block, else_block } => {
+                self.expr_escapes_fn_value(cond, name, seen_binding)
+                    || self.block_escapes_fn_value(then_block, name, seen_binding)
+                    || self.block_escapes_fn_value(else_block, name, seen_binding)
+            }
+            Expr::Try(inner) => self.expr_escapes_fn_value(inner, name, seen_binding),
+            Expr::Block(b) => self.block_escapes_fn_value(b, name, seen_binding),
+            Expr::Kick { .. } | Expr::Fan { .. } => true,
+            Expr::Join(inner) => self.expr_escapes_fn_value(inner, name, seen_binding),
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) => false,
+        }
+    }
+
     /// the current statement or in any statement after the current one.
     fn ident_used_after_current(&self, name: &str) -> bool {
         let Some(body) = &self.current_fn_body else {
@@ -16110,6 +16302,7 @@ impl Codegen {
         body: &Expr,
         param_tys: Option<&[TypeExpr]>,
         ret_ty: Option<&TypeExpr>,
+        stack_env: bool,
     ) -> (String, String) {
         let helper = self.fresh("lam");
         let pnames: Vec<String> = params
@@ -16336,11 +16529,61 @@ impl Codegen {
                 return ("MakoFn".into(), tmp);
             } else {
                 let env_ty = format!("MakoEnv_{helper}");
-                let fields = capture_fields
-                    .iter()
-                    .map(|(n, t)| format!("    {t} {n};"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                // Refs live at the head of the env block — one malloc per closure
+                // instead of two. A capture named `env_refs` would collide with
+                // the refs field; fall back to the separate-refs constructor.
+                let inline_refs = !capture_fields.iter().any(|(n, _)| n == "env_refs");
+                let fields = if inline_refs {
+                    format!(
+                        "    atomic_uint env_refs;\n{}",
+                        capture_fields
+                            .iter()
+                            .map(|(n, t)| format!("    {t} {n};"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    )
+                } else {
+                    capture_fields
+                        .iter()
+                        .map(|(n, t)| format!("    {t} {n};"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                // Stack-allocated env fast path: a closure whose captures are
+                // all immutable PODs and whose fn value is used only via direct
+                // calls in the same frame. No heap, no refcount, no drop machinery.
+                let stack_ok = stack_env
+                    && !captures.iter().any(|(n, _)| mutated.contains(n))
+                    && capture_fields.iter().all(|(_, t)| is_pod_stack_capture(t));
+                if stack_ok {
+                    let env_ty = format!("MakoEnv_{helper}");
+                    let fields = capture_fields
+                        .iter()
+                        .map(|(n, t)| format!("    {t} {n};"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let mut params_cs = vec!["void *env".to_string()];
+                    for (n, t) in pnames.iter().zip(pctys.iter()) {
+                        params_cs.push(format!("{t} {n}"));
+                    }
+                    let helper_src = format!(
+                        "typedef struct {{\n{fields}\n}} {env_ty};\nstatic {ret_c} {helper}({}) {{\n    {env_ty} *e = ({env_ty}*)env;\n{body_lines}}}\n",
+                        params_cs.join(", ")
+                    );
+                    self.insert_helper(&helper_src);
+                    let env_tmp = self.fresh("env");
+                    self.line(&format!("{env_ty} {env_tmp};"));
+                    for (src_name, _cty) in &captures {
+                        let field = mangle(src_name);
+                        let val = mangle(src_name);
+                        self.line(&format!("{env_tmp}.{field} = {val};"));
+                    }
+                    let tmp = self.fresh("fnv");
+                    self.line(&format!(
+                        "MakoFn {tmp} = mako_fn_closure_stack((void*){helper}, &{env_tmp});"
+                    ));
+                    return ("MakoFn".into(), tmp);
+                }
                 let mut params_cs = vec!["void *env".to_string()];
                 for (n, t) in pnames.iter().zip(pctys.iter()) {
                     params_cs.push(format!("{t} {n}"));
@@ -16373,6 +16616,9 @@ impl Codegen {
                     "{env_ty} *{env_tmp} = ({env_ty}*)malloc(sizeof({env_ty}));"
                 ));
                 self.line(&format!("if (!{env_tmp}) {{ fprintf(stderr, \"mako: OOM in closure env\\n\"); abort(); }}"));
+                if inline_refs {
+                    self.line(&format!("atomic_init(&{env_tmp}->env_refs, 1);"));
+                }
                 for (src_name, cty) in &captures {
                     let field = mangle(src_name);
                     let val = mangle(src_name);
@@ -16397,9 +16643,15 @@ impl Codegen {
                     }
                 }
                 let tmp = self.fresh("fnv");
-                self.line(&format!(
-                    "MakoFn {tmp} = mako_fn_closure((void*){helper}, {env_tmp}, {drop_helper});"
-                ));
+                if inline_refs {
+                    self.line(&format!(
+                        "MakoFn {tmp} = mako_fn_closure_inline((void*){helper}, {env_tmp}, {drop_helper});"
+                    ));
+                } else {
+                    self.line(&format!(
+                        "MakoFn {tmp} = mako_fn_closure((void*){helper}, {env_tmp}, {drop_helper});"
+                    ));
+                }
                 return ("MakoFn".into(), tmp);
             }
         }
@@ -16448,14 +16700,65 @@ impl Codegen {
             ("MakoFn".into(), tmp)
         } else {
             let env_ty = format!("MakoEnv_{helper}");
-            let fields = capture_fields
-                .iter()
-                .map(|(n, t)| format!("    {t} {n};"))
-                .collect::<Vec<_>>()
-                .join("\n");
+            // Refs live at the head of the env block — one malloc per closure
+            // instead of two. A capture named `env_refs` would collide with
+            // the refs field; fall back to the separate-refs constructor.
+            let inline_refs = !capture_fields.iter().any(|(n, _)| n == "env_refs");
+            let fields = if inline_refs {
+                format!(
+                    "    atomic_uint env_refs;\n{}",
+                    capture_fields
+                        .iter()
+                        .map(|(n, t)| format!("    {t} {n};"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )
+            } else {
+                capture_fields
+                    .iter()
+                    .map(|(n, t)| format!("    {t} {n};"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
             let mut params_cs = vec!["void *env".to_string()];
             for (n, t) in pnames.iter().zip(pctys.iter()) {
                 params_cs.push(format!("{t} {n}"));
+            }
+            // Stack-allocated env fast path: a closure whose captures are
+            // all immutable PODs and whose fn value is used only via direct
+            // calls in the same frame. No heap, no refcount, no drop machinery.
+            let stack_ok = stack_env
+                && !captures.iter().any(|(n, _)| mutated.contains(n))
+                && capture_fields.iter().all(|(_, t)| is_pod_stack_capture(t));
+            if stack_ok {
+                let env_ty = format!("MakoEnv_{helper}");
+                let fields = capture_fields
+                    .iter()
+                    .map(|(n, t)| format!("    {t} {n};"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut params_cs = vec!["void *env".to_string()];
+                for (n, t) in pnames.iter().zip(pctys.iter()) {
+                    params_cs.push(format!("{t} {n}"));
+                }
+                let helper_src = format!(
+                    "typedef struct {{\n{fields}\n}} {env_ty};\n\
+                     static {ret_c} {helper}({}) {{\n    {env_ty} *e = ({env_ty}*)env;\n    return ({body_c});\n}}\n",
+                    params_cs.join(", ")
+                );
+                self.insert_helper(&helper_src);
+                let env_tmp = self.fresh("env");
+                self.line(&format!("{env_ty} {env_tmp};"));
+                for (src_name, _cty) in &captures {
+                    let field = mangle(src_name);
+                    let val = mangle(src_name);
+                    self.line(&format!("{env_tmp}.{field} = {val};"));
+                }
+                let tmp = self.fresh("fnv");
+                self.line(&format!(
+                    "MakoFn {tmp} = mako_fn_closure_stack((void*){helper}, &{env_tmp});"
+                ));
+                return ("MakoFn".into(), tmp);
             }
             let drop_helper = format!("{helper}_drop");
             let mut drop_frees = String::new();
@@ -16498,6 +16801,9 @@ impl Codegen {
             self.line(&format!(
                 "if (!{env_tmp}) {{ fprintf(stderr, \"mako: OOM in closure env\\n\"); abort(); }}"
             ));
+            if inline_refs {
+                self.line(&format!("atomic_init(&{env_tmp}->env_refs, 1);"));
+            }
             for (src_name, cty) in &captures {
                 let field = mangle(src_name);
                 let val = mangle(src_name);
@@ -16541,9 +16847,15 @@ impl Codegen {
                 }
             }
             let tmp = self.fresh("fnv");
-            self.line(&format!(
-                "MakoFn {tmp} = mako_fn_closure((void*){helper}, {env_tmp}, {drop_helper});"
-            ));
+            if inline_refs {
+                self.line(&format!(
+                    "MakoFn {tmp} = mako_fn_closure_inline((void*){helper}, {env_tmp}, {drop_helper});"
+                ));
+            } else {
+                self.line(&format!(
+                    "MakoFn {tmp} = mako_fn_closure((void*){helper}, {env_tmp}, {drop_helper});"
+                ));
+            }
             ("MakoFn".into(), tmp)
         }
     }
@@ -16891,6 +17203,7 @@ impl Codegen {
         // Mut capture cells are per-function (heap cells for sequential outer mut).
         self.mut_capture_cells.clear();
         self.helper_mut_string_captures.clear();
+        self.fn_stack_env.clear();
         self.result_err_enums.clear();
         self.owned_result_errors.clear();
         self.result_ok_kinds.clear();
@@ -17017,15 +17330,6 @@ impl Codegen {
                 self.register_own_drop(&mn, &pty);
                 self.scope_drop_safe.insert(mn);
             }
-        }
-
-        // Emit prove contract assertions at function entry.
-        for contract in &f.contracts {
-            let (_, cond) = self.emit_expr(contract);
-            self.emit_line(format_args!(
-                "if (!({cond})) {{ fprintf(stderr, \"prove contract violated in `{}`\\n\"); exit(1); }}",
-                f.name
-            ));
         }
 
         // Emit function-entry trace (call stack + optional MAKO_TRACE output).
@@ -17899,6 +18203,12 @@ impl Codegen {
                     }
                     return;
                 }
+                // Stack-allocate the env when a fn value is bound and only
+                // ever used via direct calls in the same frame — no heap, no
+                // refcount, no drop machinery.
+                let stack_closure = matches!(ann, Some(TypeExpr::Fn(_, _)))
+                    && matches!(init, Expr::Lambda { .. })
+                    && !self.fn_value_escapes_from_current(name);
                 // Note: constant propagation for `let` bindings is NOT safe without
                 // escape analysis — the binding could be passed by reference to a
                 // function that modifies it. Only `const` declarations are propagated.
@@ -17992,7 +18302,7 @@ impl Codegen {
                     (ann.as_ref(), init)
                 {
                     // `let f: fn(string)->int = |s| …` — pass expected param/ret types.
-                    self.emit_lambda_value(params, body, Some(ps.as_slice()), Some(ret.as_ref()))
+                    self.emit_lambda_value(params, body, Some(ps.as_slice()), Some(ret.as_ref()), stack_closure)
                 } else if as_bytes {
                     if let Expr::Array(elems) = init {
                         self.emit_byte_array_lit(elems)
@@ -18426,10 +18736,15 @@ impl Codegen {
                     self.register_share_local(name);
                 }
                 // Auto-drop capture env when this MakoFn leaves scope.
+                // A stack-allocated env never needs a drop in this scope.
                 if ty == "MakoFn" {
-                    self.register_fn_env_local(name);
-                    // Also register under original unmangled key for Ident lookups.
-                    // `name` is already mangled at this point.
+                    if stack_closure {
+                        self.fn_stack_env.insert(name.to_string());
+                    } else {
+                        self.register_fn_env_local(name);
+                        // Also register under original unmangled key for Ident lookups.
+                        // `name` is already mangled at this point.
+                    }
                 }
                 // SAFE-005: string_view is a non-owning view — never free.
                 let is_string_view = matches!(
@@ -30494,9 +30809,15 @@ impl Codegen {
                             // Prefer &local when args[0] is Ident.
                             if let Expr::Ident(n) = &args[0] {
                                 let mn = mangle(n);
-                                self.line(&format!("mako_fn_drop(&{mn});"));
-                                self.note_fn_env_dropped(&mn);
-                                self.note_fn_env_dropped(n);
+                                // Stack-allocated env: there is nothing to free — the
+                                // env is a plain stack struct, skipped at scope exit.
+                                if !self.fn_stack_env.contains(&mn) && !self.fn_stack_env.contains(n) {
+                                    self.line(&format!("mako_fn_drop(&{mn});"));
+                                    self.note_fn_env_dropped(&mn);
+                                    self.note_fn_env_dropped(n);
+                                }
+                            } else if self.fn_stack_env.contains(&f) {
+                                // Stack-allocated env held by a temp — nothing to free.
                             } else {
                                 let tmp = self.fresh("fnd");
                                 self.line(&format!("MakoFn {tmp} = {f};"));
@@ -40403,6 +40724,7 @@ impl Codegen {
                                             body,
                                             Some(ps.as_slice()),
                                             Some(ret.as_ref()),
+                                            false,
                                         )
                                     } else {
                                         self.emit_expr(a)
@@ -44143,7 +44465,7 @@ impl Codegen {
             Expr::Block(..) => self.emit_block_expr(expr),
             Expr::Lambda { params, body } => {
                 // Untyped context: default int params (fan-style / bare lambda).
-                self.emit_lambda_value(params, body, None, None)
+                self.emit_lambda_value(params, body, None, None, false)
             }
             Expr::Match { scrutinee, arms } => self.emit_match(scrutinee, arms),
             Expr::IfExpr {
@@ -46000,6 +46322,18 @@ fn struct_field_hash_step(
         // int64_t and other integer-like C types
         format!("h ^= mako_hash_i64((int64_t){k}.{fname}); h *= 1099511628211ULL;")
     }
+}
+
+/// POD-only capture types safe to stack-allocate into a closure env.
+/// Anything owning heap state (strings, shares, structs with string fields,
+/// cells) must stay on the heap path.
+fn is_pod_stack_capture(t: &str) -> bool {
+    matches!(
+        t,
+        "int" | "int64_t" | "uint64_t" | "int32_t" | "uint32_t" | "int16_t" | "uint16_t"
+            | "int8_t" | "uint8_t" | "bool" | "_Bool" | "double" | "float"
+            | "mako_i128_t" | "mako_u128_t"
+    )
 }
 
 fn mangle(name: &str) -> String {

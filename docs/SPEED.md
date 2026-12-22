@@ -69,6 +69,7 @@ contract.
 | `string_view` / `str_as_view` | **Zero-copy** reads; never free the view |
 | Small channels (`cap ≤ 4` / `cap == 0`) | **Zero-allocation ring** — inline 4-slot buffer (`inline_buf[4]`) in `MakoChan`, zero malloc on creation |
 | Channel send/recv (buffered, not full/empty) | **One mutex** — enqueue/dequeue and wake a waiter without unlock/relock |
+| Non-escaping POD capture closures | **Stack-allocated env** (`mako_fn_closure_stack`) — no malloc, no refcount, no drop helper; escape analysis proves every use is a direct call |
 | Actor scalar messages | **Zero-alloc pack** (tag+payload in one `int64`) + always-inlined constructors; envelope pointers stay off this path |
 | Fully-initialized struct literals | **`memset` elision** — codegen skips zeroing when all fields are explicitly assigned, eliminating redundant cache writes |
 | `arr[i].field` / nested `rows[r].cells[c].score` | **`&arr.data[i]`** after a bounds check — no array-header copy, named element pointer reused while the index is live, no extra index temp for idents. String slots on an lvalue use `.data[i]`. `let t = arr[i]`, stores, and `return arr[i].s` still copy/clone |
@@ -93,7 +94,7 @@ storage. The full suite passes under AddressSanitizer (within safe Makori code;
 `unsafe` blocks and FFI remain outside this guarantee). Free is cold
 (`MAKO_UNLIKELY`); stack lits and zero-copy string compares never malloc.
 
-Capturing closures (env boxes) stay residual until they can pay for themselves. Measured on a quiet host: ~17.4× vs Rust on `closure_env_create` (`examples/bench/micro.mko`, ~8.0 ms vs ~0.46 ms for 1M create-and-call; Rust lowers captures to zero-alloc fn pointers while Mako allocates an env box + refcount per closure creation). Non-strict regression budget in `benchmarks/performance-contract.json` — not a faster-than-Rust claim.
+Capturing closures use a **stack-allocated env** when the closure does not escape its frame and captures are plain PODs (ints, bools, floats, `_Bool`): the compiler verifies every use is a direct call in the same frame, emits a function-scope struct instead of a heap env box, skips the refcount atomic-init and the drop machinery — and `mako_fn_closure_stack` sets no refs at all. Measured on a quiet host: **~0.5× vs Rust** on `closure_env_create` (`examples/bench/micro.mko`, ~0.36 ms vs ~0.71 ms for 1M create-and-call). Escaping, mutable, string/struct-with-string, or share captures keep the heap path. Non-strict regression budget in `benchmarks/performance-contract.json`.
 
 ### Portable timeouts (runtime trust seed)
 
