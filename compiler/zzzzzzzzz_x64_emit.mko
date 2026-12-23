@@ -125,10 +125,28 @@ fn sh_emit_x64_code(prog: ShProgram, str_sym_base: int, fn_sym_base: int, rt_sym
         let rem = frame % 16
         if rem != 0 { frame = frame + (16 - rem) }
         if frame > 0 {
-            code = append(code, 0x48); code = append(code, 0x81); code = append(code, 0xEC)
-            let fb = x64b_u32_bytes(frame)
-            let mut bi = 0
-            while bi < len(fb) { code = append(code, fb[bi]); bi = bi + 1 }
+            if is_win64 and frame >= 4096 {
+                // Probe every 4096-byte page on Win64 so we never skip Windows' stack guard page.
+                let mut rem_f = frame
+                while rem_f >= 4096 {
+                    // sub rsp, 4096; or qword ptr [rsp], 0
+                    code = append(code, 0x48); code = append(code, 0x81); code = append(code, 0xEC)
+                    code = append(code, 0x00); code = append(code, 0x10); code = append(code, 0x00); code = append(code, 0x00)
+                    code = append(code, 0x48); code = append(code, 0x83); code = append(code, 0x0C); code = append(code, 0x24); code = append(code, 0x00)
+                    rem_f = rem_f - 4096
+                }
+                if rem_f > 0 {
+                    code = append(code, 0x48); code = append(code, 0x81); code = append(code, 0xEC)
+                    let fb = x64b_u32_bytes(rem_f)
+                    let mut bi = 0
+                    while bi < len(fb) { code = append(code, fb[bi]); bi = bi + 1 }
+                }
+            } else {
+                code = append(code, 0x48); code = append(code, 0x81); code = append(code, 0xEC)
+                let fb = x64b_u32_bytes(frame)
+                let mut bi = 0
+                while bi < len(fb) { code = append(code, fb[bi]); bi = bi + 1 }
+            }
         }
 
         // Spill parameters 0..param_count-1 into [rbp - (pi+1)*8]

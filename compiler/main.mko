@@ -27,7 +27,8 @@ fn sh_dir_of(path: string) -> string {
     let n = str_len(path)
     let mut i = n - 1
     while i >= 0 {
-        if str_byte_at(path, i) == 47 {
+        let ch = str_byte_at(path, i)
+        if ch == 47 or ch == 92 {
             if i == 0 { return "/" }
             return path[0:i]
         }
@@ -40,7 +41,8 @@ fn sh_base_of(path: string) -> string {
     let n = str_len(path)
     let mut i = n - 1
     while i >= 0 {
-        if str_byte_at(path, i) == 47 {
+        let ch = str_byte_at(path, i)
+        if ch == 47 or ch == 92 {
             return path[i + 1:n]
         }
         i = i - 1
@@ -276,7 +278,7 @@ fn sh_build_source_to_exe(source: string, out_exe: string, emit_obj: string, rt_
         return 1
     }
     let mut link_cmd = if host_os() == "windows" {
-        "clang -O2 -o " + out_exe + " " + obj_path + " " + rt_path
+        "clang -O2 -Wl,/STACK:67108864 -o " + out_exe + " " + obj_path + " " + rt_path
     } else if host_os() == "linux" {
         "cc -O2 -no-pie -pthread -o " + out_exe + " " + obj_path + " " + rt_path
     } else {

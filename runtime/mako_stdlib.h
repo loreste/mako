@@ -3390,8 +3390,35 @@ static inline MakoByteArray mako_slice_clip_byte(MakoByteArray a) {
 static inline mako_u128_t mako_u128_add(mako_u128_t a, mako_u128_t b) { return a + b; }
 static inline mako_u128_t mako_u128_sub(mako_u128_t a, mako_u128_t b) { return a - b; }
 static inline mako_u128_t mako_u128_mul(mako_u128_t a, mako_u128_t b) { return a * b; }
+#ifdef _WIN32
+/* Avoid libgcc/compiler-rt __udivti3/__umodti3/__divti3/__modti3 on Windows MSVC. */
+static inline mako_u128_t mako_u128_divmod(mako_u128_t a, mako_u128_t b, mako_u128_t *rem_out) {
+    if (b == 0) {
+        if (rem_out) *rem_out = 0;
+        return 0;
+    }
+    mako_u128_t q = 0;
+    mako_u128_t r = 0;
+    for (int i = 127; i >= 0; i--) {
+        r = (r << 1) | ((a >> i) & (mako_u128_t)1);
+        if (r >= b) {
+            r -= b;
+            q |= ((mako_u128_t)1 << i);
+        }
+    }
+    if (rem_out) *rem_out = r;
+    return q;
+}
+static inline mako_u128_t mako_u128_div(mako_u128_t a, mako_u128_t b) { return mako_u128_divmod(a, b, NULL); }
+static inline mako_u128_t mako_u128_rem(mako_u128_t a, mako_u128_t b) {
+    mako_u128_t r = 0;
+    mako_u128_divmod(a, b, &r);
+    return r;
+}
+#else
 static inline mako_u128_t mako_u128_div(mako_u128_t a, mako_u128_t b) { return b == 0 ? 0 : a / b; }
 static inline mako_u128_t mako_u128_rem(mako_u128_t a, mako_u128_t b) { return b == 0 ? 0 : a % b; }
+#endif
 static inline mako_u128_t mako_u128_shl(mako_u128_t a, int64_t s) {
     unsigned int sh = (unsigned int)s & 127u;
     return sh == 0 ? a : (a << sh);
@@ -3418,7 +3445,28 @@ static inline MakoString mako_u128_to_hex(mako_u128_t a) {
 static inline mako_i128_t mako_i128_add(mako_i128_t a, mako_i128_t b) { return a + b; }
 static inline mako_i128_t mako_i128_sub(mako_i128_t a, mako_i128_t b) { return a - b; }
 static inline mako_i128_t mako_i128_mul(mako_i128_t a, mako_i128_t b) { return a * b; }
+#ifdef _WIN32
+static inline mako_i128_t mako_i128_div(mako_i128_t a, mako_i128_t b) {
+    if (b == 0) return 0;
+    int neg = (a < 0) ^ (b < 0);
+    mako_u128_t ua = a < 0 ? (mako_u128_t)0 - (mako_u128_t)a : (mako_u128_t)a;
+    mako_u128_t ub = b < 0 ? (mako_u128_t)0 - (mako_u128_t)b : (mako_u128_t)b;
+    mako_u128_t uq = mako_u128_divmod(ua, ub, NULL);
+    return neg ? (mako_i128_t)((mako_u128_t)0 - uq) : (mako_i128_t)uq;
+}
+static inline mako_i128_t mako_i128_rem(mako_i128_t a, mako_i128_t b) {
+    if (b == 0) return 0;
+    int neg = (a < 0);
+    mako_u128_t ua = a < 0 ? (mako_u128_t)0 - (mako_u128_t)a : (mako_u128_t)a;
+    mako_u128_t ub = b < 0 ? (mako_u128_t)0 - (mako_u128_t)b : (mako_u128_t)b;
+    mako_u128_t ur = 0;
+    mako_u128_divmod(ua, ub, &ur);
+    return neg ? (mako_i128_t)((mako_u128_t)0 - ur) : (mako_i128_t)ur;
+}
+#else
 static inline mako_i128_t mako_i128_div(mako_i128_t a, mako_i128_t b) { return b == 0 ? 0 : a / b; }
+static inline mako_i128_t mako_i128_rem(mako_i128_t a, mako_i128_t b) { return b == 0 ? 0 : a % b; }
+#endif
 static inline int64_t mako_i128_cmp(mako_i128_t a, mako_i128_t b) {
     return a < b ? -1 : (a > b ? 1 : 0);
 }

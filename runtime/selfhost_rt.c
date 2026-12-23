@@ -19,6 +19,19 @@
  * the OS, memory, string, slice, map, float, and POSIX-thread ABI primitives.
  */
 
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#endif
+#endif
 #define _CRT_SECURE_NO_WARNINGS 1
 #include <ctype.h>
 #include <errno.h>

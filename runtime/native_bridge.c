@@ -11532,9 +11532,7 @@ int64_t mako_native_i128_div(int64_t a, int64_t b) {
 }
 
 int64_t mako_native_i128_rem(int64_t a, int64_t b) {
-    mako_i128_t va = mako_native_i128_unbox_val(a);
-    mako_i128_t vb = mako_native_i128_unbox_val(b);
-    return mako_native_u128_box_val((mako_u128_t)(vb == 0 ? 0 : (va % vb)));
+    return mako_native_u128_box_val((mako_u128_t)mako_i128_rem(mako_native_i128_unbox_val(a), mako_native_i128_unbox_val(b)));
 }
 
 int64_t mako_native_i128_shl(int64_t a, int64_t b) {

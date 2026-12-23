@@ -263,6 +263,9 @@ pub fn base_link_args(opts: &BuildOpts) -> Vec<String> {
     match os {
         OsKind::Windows => {
             args.push("-lws2_32".into());
+            if !opts.target.as_deref().is_some_and(|t| t.contains("gnu")) {
+                args.push("-Wl,/STACK:67108864".into());
+            }
         }
         OsKind::Wasm => {}
         OsKind::Macos | OsKind::Linux | OsKind::Other => {
