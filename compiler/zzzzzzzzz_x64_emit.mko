@@ -1,0 +1,801 @@
+// Full x86_64 machine-code emitter and ELF64 x86_64 relocatable object writer
+// for the self-hosted Mako compiler (`makoc build` on Linux x86_64).
+//
+// Consumes the exact same 21-opcode `ShProgram` IR as the ARM64 emitter.
+// Uses a 16-byte-aligned eval stack (`sub rsp, 16; mov [rsp], rax`) so every
+// SysV AMD64 call obeys 16-byte stack alignment automatically, including
+// >6 stack-passed arguments. Avoids passing the module byte buffer to helpers
+// so stage-0 COW slices never trigger quadratic copies.
+
+const SH_X64_RELOC_PLT32 = 4
+const SH_X64_RELOC_PC32 = 2
+
+struct ShX64Reloc {
+    byte_off: int
+    rtype: int
+    sym_idx: int
+    addend: int
+}
+
+struct ShX64Build {
+    code: []int
+    fn_starts: []int
+    relocs: []ShX64Reloc
+    rodata: string
+    str_offsets: []int
+    ok: bool
+    error: string
+}
+
+fn sh_emit_le_signed(sb: StrBuilder, val: int, count: int) -> int {
+    let mut i = 0
+    while i < count {
+        builder_write_byte(sb, byte((val >> (i * 8)) & 0xFF))
+        i = i + 1
+    }
+    return 0
+}
+
+fn x64b_u32_bytes(val: int) -> []int {
+    return [val & 0xFF, (val >> 8) & 0xFF, (val >> 16) & 0xFF, (val >> 24) & 0xFF]
+}
+
+fn x64b_u64_bytes(val: int) -> []int {
+    let mut b = make([]int, 0, 8)
+    let mut i = 0
+    while i < 8 { b = append(b, (val >> (i * 8)) & 0xFF); i = i + 1 }
+    return b
+}
+
+fn x64b_push_rax_bytes() -> []int {
+    return [0x48, 0x83, 0xEC, 0x10, 0x48, 0x89, 0x04, 0x24]
+}
+
+fn x64b_pop_reg_bytes(reg: int) -> []int {
+    let rex = if reg >= 8 { 0x4C } else { 0x48 }
+    let modrm = 0x04 | ((reg & 7) << 3)
+    return [rex, 0x8B, modrm, 0x24, 0x48, 0x83, 0xC4, 0x10]
+}
+
+fn x64b_load_r10_disp_bytes(reg: int, disp: int) -> []int {
+    let mut rex = 0x49
+    if reg >= 8 { rex = rex | 0x04 }
+    let modrm = 0x82 | ((reg & 7) << 3)
+    return [rex, 0x8B, modrm, disp & 0xFF, (disp >> 8) & 0xFF, (disp >> 16) & 0xFF, (disp >> 24) & 0xFF]
+}
+
+fn x64b_store_rbp_bytes(disp: int, reg: int) -> []int {
+    let rex = if reg >= 8 { 0x4C } else { 0x48 }
+    let modrm = 0x85 | ((reg & 7) << 3)
+    return [rex, 0x89, modrm, disp & 0xFF, (disp >> 8) & 0xFF, (disp >> 16) & 0xFF, (disp >> 24) & 0xFF]
+}
+
+fn x64b_load_rbp_bytes(reg: int, disp: int) -> []int {
+    let rex = if reg >= 8 { 0x4C } else { 0x48 }
+    let modrm = 0x85 | ((reg & 7) << 3)
+    return [rex, 0x8B, modrm, disp & 0xFF, (disp >> 8) & 0xFF, (disp >> 16) & 0xFF, (disp >> 24) & 0xFF]
+}
+
+fn x64b_arg_reg(k: int, is_win64: bool) -> int {
+    if is_win64 {
+        if k == 0 { return 1 } // rcx
+        if k == 1 { return 2 } // rdx
+        if k == 2 { return 8 } // r8
+        return 9               // r9
+    }
+    if k == 0 { return 7 } // rdi
+    if k == 1 { return 6 } // rsi
+    if k == 2 { return 2 } // rdx
+    if k == 3 { return 1 } // rcx
+    if k == 4 { return 8 } // r8
+    return 9               // r9
+}
+
+fn sh_emit_x64_code(prog: ShProgram, str_sym_base: int, fn_sym_base: int, rt_sym_base: int, ext_sym_base: int, is_win64: bool) -> ShX64Build {
+    let ro = str_builder()
+    let mut str_offsets = make([]int, len(prog.strings), len(prog.strings))
+    let mut si = 0
+    while si < len(prog.strings) {
+        str_offsets[si] = builder_len(ro)
+        builder_write(ro, prog.strings[si])
+        builder_write_byte(ro, byte(0))
+        si = si + 1
+    }
+    if builder_len(ro) == 0 { codegen_emit_u64(ro, 0) }
+
+    let max_reg_args = if is_win64 { 4 } else { 6 }
+    let shadow = if is_win64 { 32 } else { 0 }
+    let reloc_addend = if is_win64 { 0 } else { -4 }
+
+    let mut code: []int = []
+    let mut fn_starts = make([]int, len(prog.fns), len(prog.fns))
+    let mut relocs: []ShX64Reloc = []
+    let mut user_call_sites: []int = []
+    let mut user_call_targets: []int = []
+
+    let mut fi = 0
+    while fi < len(prog.fns) {
+        let f = prog.fns[fi]
+        fn_starts[fi] = len(code)
+
+        // Prologue: push rbp; mov rbp, rsp; sub rsp, frame
+        code = append(code, 0x55)
+        code = append(code, 0x48); code = append(code, 0x89); code = append(code, 0xE5)
+        let mut frame = f.local_count * 8
+        let rem = frame % 16
+        if rem != 0 { frame = frame + (16 - rem) }
+        if frame > 0 {
+            code = append(code, 0x48); code = append(code, 0x81); code = append(code, 0xEC)
+            let fb = x64b_u32_bytes(frame)
+            let mut bi = 0
+            while bi < len(fb) { code = append(code, fb[bi]); bi = bi + 1 }
+        }
+
+        // Spill parameters 0..param_count-1 into [rbp - (pi+1)*8]
+        let mut pi = 0
+        while pi < f.param_count {
+            let ldisp = -((pi + 1) * 8)
+            if pi < max_reg_args {
+                let sb = x64b_store_rbp_bytes(ldisp, x64b_arg_reg(pi, is_win64))
+                let mut bi = 0
+                while bi < len(sb) { code = append(code, sb[bi]); bi = bi + 1 }
+            } else {
+                let sdisp = 16 + shadow + (pi - max_reg_args) * 8
+                let lb = x64b_load_rbp_bytes(0, sdisp)
+                let mut bi = 0
+                while bi < len(lb) { code = append(code, lb[bi]); bi = bi + 1 }
+                let sb = x64b_store_rbp_bytes(ldisp, 0)
+                bi = 0
+                while bi < len(sb) { code = append(code, sb[bi]); bi = bi + 1 }
+            }
+            pi = pi + 1
+        }
+
+        let lcnt = if f.label_count > 0 { f.label_count } else { 1 }
+        let mut label_pos = make([]int, lcnt, lcnt)
+        let mut li = 0
+        while li < lcnt { label_pos[li] = -1; li = li + 1 }
+        let mut patch_off: []int = []
+        let mut patch_lbl: []int = []
+
+        let iend = f.inst_start + f.inst_count
+        let mut ii = f.inst_start
+        while ii < iend {
+            let ins = prog.insts[ii]
+            let op = ins.op
+            if op == SH_OP_CONST_INT {
+                code = append(code, 0x48); code = append(code, 0xB8)
+                let ub = x64b_u64_bytes(ins.a)
+                let mut bi = 0
+                while bi < len(ub) { code = append(code, ub[bi]); bi = bi + 1 }
+                let pb = x64b_push_rax_bytes()
+                bi = 0
+                while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+            } else if op == SH_OP_CONST_STR or op == SH_OP_CONST_FLOAT {
+                let sid = ins.a
+                let slen = str_len(prog.strings[sid])
+                // lea arg0, [rip + 0] (rdi on SysV = 0x3D, rcx on Win64 = 0x0D)
+                let lea_modrm = if is_win64 { 0x0D } else { 0x3D }
+                code = append(code, 0x48); code = append(code, 0x8D); code = append(code, lea_modrm)
+                let ro_off = len(code)
+                code = append(code, 0); code = append(code, 0); code = append(code, 0); code = append(code, 0)
+                relocs = append(relocs, ShX64Reloc { byte_off: ro_off, rtype: SH_X64_RELOC_PC32, sym_idx: str_sym_base + sid, addend: reloc_addend })
+                // movabs arg1, slen (rsi on SysV = 0xBE, rdx on Win64 = 0xBA)
+                let mov_a1 = if is_win64 { 0xBA } else { 0xBE }
+                code = append(code, 0x48); code = append(code, mov_a1)
+                let ub = x64b_u64_bytes(slen)
+                let mut bi = 0
+                while bi < len(ub) { code = append(code, ub[bi]); bi = bi + 1 }
+                if shadow > 0 { code = append(code, 0x48); code = append(code, 0x83); code = append(code, 0xEC); code = append(code, shadow) }
+                code = append(code, 0xE8)
+                let c_off = len(code)
+                code = append(code, 0); code = append(code, 0); code = append(code, 0); code = append(code, 0)
+                relocs = append(relocs, ShX64Reloc { byte_off: c_off, rtype: SH_X64_RELOC_PLT32, sym_idx: rt_sym_base + SH_RT_STR_LIT, addend: reloc_addend })
+                if op == SH_OP_CONST_FLOAT {
+                    // mov arg0, rax (rdi=0xC7, rcx=0xC1)
+                    let m_a0 = if is_win64 { 0xC1 } else { 0xC7 }
+                    code = append(code, 0x48); code = append(code, 0x89); code = append(code, m_a0)
+                    code = append(code, 0xE8)
+                    let pf_off = len(code)
+                    code = append(code, 0); code = append(code, 0); code = append(code, 0); code = append(code, 0)
+                    relocs = append(relocs, ShX64Reloc { byte_off: pf_off, rtype: SH_X64_RELOC_PLT32, sym_idx: rt_sym_base + SH_RT_PARSE_FLOAT, addend: reloc_addend })
+                }
+                if shadow > 0 { code = append(code, 0x48); code = append(code, 0x83); code = append(code, 0xC4); code = append(code, shadow) }
+                let pb = x64b_push_rax_bytes()
+                bi = 0
+                while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+            } else if op == SH_OP_LOAD_LOCAL {
+                let lb = x64b_load_rbp_bytes(0, -((ins.a + 1) * 8))
+                let mut bi = 0
+                while bi < len(lb) { code = append(code, lb[bi]); bi = bi + 1 }
+                let pb = x64b_push_rax_bytes()
+                bi = 0
+                while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+            } else if op == SH_OP_STORE_LOCAL {
+                let popb = x64b_pop_reg_bytes(0)
+                let mut bi = 0
+                while bi < len(popb) { code = append(code, popb[bi]); bi = bi + 1 }
+                let sb = x64b_store_rbp_bytes(-((ins.a + 1) * 8), 0)
+                bi = 0
+                while bi < len(sb) { code = append(code, sb[bi]); bi = bi + 1 }
+            } else if op == SH_OP_ADD_LOCAL_CONST {
+                let lb = x64b_load_rbp_bytes(0, -((ins.a + 1) * 8))
+                let mut bi = 0
+                while bi < len(lb) { code = append(code, lb[bi]); bi = bi + 1 }
+                code = append(code, 0x48); code = append(code, 0xB9)
+                let ub = x64b_u64_bytes(ins.b)
+                bi = 0
+                while bi < len(ub) { code = append(code, ub[bi]); bi = bi + 1 }
+                code = append(code, 0x48); code = append(code, 0x01); code = append(code, 0xC8)
+                let sb = x64b_store_rbp_bytes(-((ins.a + 1) * 8), 0)
+                bi = 0
+                while bi < len(sb) { code = append(code, sb[bi]); bi = bi + 1 }
+            } else if op == SH_OP_LOAD_ADD_CONST {
+                let lb = x64b_load_rbp_bytes(0, -((ins.a + 1) * 8))
+                let mut bi = 0
+                while bi < len(lb) { code = append(code, lb[bi]); bi = bi + 1 }
+                code = append(code, 0x48); code = append(code, 0xB9)
+                let ub = x64b_u64_bytes(ins.b)
+                bi = 0
+                while bi < len(ub) { code = append(code, ub[bi]); bi = bi + 1 }
+                code = append(code, 0x48); code = append(code, 0x01); code = append(code, 0xC8)
+                let pb = x64b_push_rax_bytes()
+                bi = 0
+                while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+            } else if op == SH_OP_CMP_JZ {
+                let p1 = x64b_pop_reg_bytes(1)
+                let mut bi = 0
+                while bi < len(p1) { code = append(code, p1[bi]); bi = bi + 1 }
+                let p0 = x64b_pop_reg_bytes(0)
+                bi = 0
+                while bi < len(p0) { code = append(code, p0[bi]); bi = bi + 1 }
+                code = append(code, 0x48); code = append(code, 0x39); code = append(code, 0xC8)
+                let bop = ins.a
+                let mut jcc = 0x85
+                if bop == SH_BIN_EQ { jcc = 0x85 }
+                else if bop == SH_BIN_NE { jcc = 0x84 }
+                else if bop == SH_BIN_LT { jcc = 0x8D }
+                else if bop == SH_BIN_LE { jcc = 0x8F }
+                else if bop == SH_BIN_GT { jcc = 0x8E }
+                else if bop == SH_BIN_GE { jcc = 0x8C }
+                code = append(code, 0x0F); code = append(code, jcc)
+                patch_off = append(patch_off, len(code))
+                patch_lbl = append(patch_lbl, ins.b)
+                code = append(code, 0); code = append(code, 0); code = append(code, 0); code = append(code, 0)
+            } else if op == SH_OP_DROP {
+                code = append(code, 0x48); code = append(code, 0x83); code = append(code, 0xC4); code = append(code, 0x10)
+            } else if op == SH_OP_DUP {
+                code = append(code, 0x48); code = append(code, 0x8B); code = append(code, 0x04); code = append(code, 0x24)
+                let pb = x64b_push_rax_bytes()
+                let mut bi = 0
+                while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+            } else if op == SH_OP_UNARY {
+                let popb = x64b_pop_reg_bytes(0)
+                let mut bi = 0
+                while bi < len(popb) { code = append(code, popb[bi]); bi = bi + 1 }
+                if ins.a == SH_UN_NEG {
+                    code = append(code, 0x48); code = append(code, 0xF7); code = append(code, 0xD8)
+                } else if ins.a == SH_UN_NOT {
+                    code = append(code, 0x48); code = append(code, 0x85); code = append(code, 0xC0)
+                    code = append(code, 0x0F); code = append(code, 0x94); code = append(code, 0xC0)
+                    code = append(code, 0x48); code = append(code, 0x0F); code = append(code, 0xB6); code = append(code, 0xC0)
+                } else if ins.a == SH_UN_BITNOT {
+                    code = append(code, 0x48); code = append(code, 0xF7); code = append(code, 0xD0)
+                }
+                let pb = x64b_push_rax_bytes()
+                bi = 0
+                while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+            } else if op == SH_OP_BINARY {
+                let p1 = x64b_pop_reg_bytes(1)
+                let mut bi = 0
+                while bi < len(p1) { code = append(code, p1[bi]); bi = bi + 1 }
+                let p0 = x64b_pop_reg_bytes(0)
+                bi = 0
+                while bi < len(p0) { code = append(code, p0[bi]); bi = bi + 1 }
+                let bop = ins.a
+                if bop == SH_BIN_ADD {
+                    code = append(code, 0x48); code = append(code, 0x01); code = append(code, 0xC8)
+                } else if bop == SH_BIN_SUB {
+                    code = append(code, 0x48); code = append(code, 0x29); code = append(code, 0xC8)
+                } else if bop == SH_BIN_MUL {
+                    code = append(code, 0x48); code = append(code, 0x0F); code = append(code, 0xAF); code = append(code, 0xC1)
+                } else if bop == SH_BIN_DIV {
+                    code = append(code, 0x48); code = append(code, 0x99)
+                    code = append(code, 0x48); code = append(code, 0xF7); code = append(code, 0xF9)
+                } else if bop == SH_BIN_MOD {
+                    code = append(code, 0x48); code = append(code, 0x99)
+                    code = append(code, 0x48); code = append(code, 0xF7); code = append(code, 0xF9)
+                    code = append(code, 0x48); code = append(code, 0x89); code = append(code, 0xD0)
+                } else if bop == SH_BIN_BITOR {
+                    code = append(code, 0x48); code = append(code, 0x09); code = append(code, 0xC8)
+                } else if bop == SH_BIN_BITAND {
+                    code = append(code, 0x48); code = append(code, 0x21); code = append(code, 0xC8)
+                } else if bop == SH_BIN_BITXOR {
+                    code = append(code, 0x48); code = append(code, 0x31); code = append(code, 0xC8)
+                } else if bop == SH_BIN_BITANDNOT {
+                    code = append(code, 0x48); code = append(code, 0xF7); code = append(code, 0xD1)
+                    code = append(code, 0x48); code = append(code, 0x21); code = append(code, 0xC8)
+                } else if bop == SH_BIN_SHL {
+                    code = append(code, 0x48); code = append(code, 0xD3); code = append(code, 0xE0)
+                } else if bop == SH_BIN_SHR {
+                    code = append(code, 0x48); code = append(code, 0xD3); code = append(code, 0xF8)
+                } else {
+                    code = append(code, 0x48); code = append(code, 0x39); code = append(code, 0xC8)
+                    let mut setop = 0x94
+                    if bop == SH_BIN_EQ { setop = 0x94 }
+                    else if bop == SH_BIN_NE { setop = 0x95 }
+                    else if bop == SH_BIN_LT { setop = 0x9C }
+                    else if bop == SH_BIN_LE { setop = 0x9E }
+                    else if bop == SH_BIN_GT { setop = 0x9F }
+                    else if bop == SH_BIN_GE { setop = 0x9D }
+                    code = append(code, 0x0F); code = append(code, setop); code = append(code, 0xC0)
+                    code = append(code, 0x48); code = append(code, 0x0F); code = append(code, 0xB6); code = append(code, 0xC0)
+                }
+                let pb = x64b_push_rax_bytes()
+                bi = 0
+                while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+            } else if op == SH_OP_LABEL {
+                label_pos[ins.a] = len(code)
+            } else if op == SH_OP_JMP {
+                code = append(code, 0xE9)
+                patch_off = append(patch_off, len(code))
+                patch_lbl = append(patch_lbl, ins.a)
+                code = append(code, 0); code = append(code, 0); code = append(code, 0); code = append(code, 0)
+            } else if op == SH_OP_JZ {
+                let p0 = x64b_pop_reg_bytes(0)
+                let mut bi = 0
+                while bi < len(p0) { code = append(code, p0[bi]); bi = bi + 1 }
+                code = append(code, 0x48); code = append(code, 0x85); code = append(code, 0xC0)
+                code = append(code, 0x0F); code = append(code, 0x84)
+                patch_off = append(patch_off, len(code))
+                patch_lbl = append(patch_lbl, ins.a)
+                code = append(code, 0); code = append(code, 0); code = append(code, 0); code = append(code, 0)
+            } else if op == SH_OP_JNZ {
+                let p0 = x64b_pop_reg_bytes(0)
+                let mut bi = 0
+                while bi < len(p0) { code = append(code, p0[bi]); bi = bi + 1 }
+                code = append(code, 0x48); code = append(code, 0x85); code = append(code, 0xC0)
+                code = append(code, 0x0F); code = append(code, 0x85)
+                patch_off = append(patch_off, len(code))
+                patch_lbl = append(patch_lbl, ins.a)
+                code = append(code, 0); code = append(code, 0); code = append(code, 0); code = append(code, 0)
+            } else if op == SH_OP_STRUCT_ALLOC {
+                let mov_a0 = if is_win64 { 0xB9 } else { 0xBF }
+                code = append(code, 0x48); code = append(code, mov_a0)
+                let ub = x64b_u64_bytes(ins.a)
+                let mut bi = 0
+                while bi < len(ub) { code = append(code, ub[bi]); bi = bi + 1 }
+                if shadow > 0 { code = append(code, 0x48); code = append(code, 0x83); code = append(code, 0xEC); code = append(code, shadow) }
+                code = append(code, 0xE8)
+                let c_off = len(code)
+                code = append(code, 0); code = append(code, 0); code = append(code, 0); code = append(code, 0)
+                relocs = append(relocs, ShX64Reloc { byte_off: c_off, rtype: SH_X64_RELOC_PLT32, sym_idx: rt_sym_base + SH_RT_STRUCT_ALLOC, addend: reloc_addend })
+                if shadow > 0 { code = append(code, 0x48); code = append(code, 0x83); code = append(code, 0xC4); code = append(code, shadow) }
+                let pb = x64b_push_rax_bytes()
+                bi = 0
+                while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+            } else if op == SH_OP_STRUCT_CLONE {
+                let a0_reg = x64b_arg_reg(0, is_win64)
+                let p7 = x64b_pop_reg_bytes(a0_reg)
+                let mut bi = 0
+                while bi < len(p7) { code = append(code, p7[bi]); bi = bi + 1 }
+                let mov_a1 = if is_win64 { 0xBA } else { 0xBE }
+                code = append(code, 0x48); code = append(code, mov_a1)
+                let ub = x64b_u64_bytes(ins.a)
+                bi = 0
+                while bi < len(ub) { code = append(code, ub[bi]); bi = bi + 1 }
+                if shadow > 0 { code = append(code, 0x48); code = append(code, 0x83); code = append(code, 0xEC); code = append(code, shadow) }
+                code = append(code, 0xE8)
+                let c_off = len(code)
+                code = append(code, 0); code = append(code, 0); code = append(code, 0); code = append(code, 0)
+                relocs = append(relocs, ShX64Reloc { byte_off: c_off, rtype: SH_X64_RELOC_PLT32, sym_idx: rt_sym_base + SH_RT_STRUCT_CLONE, addend: reloc_addend })
+                if shadow > 0 { code = append(code, 0x48); code = append(code, 0x83); code = append(code, 0xC4); code = append(code, shadow) }
+                let pb = x64b_push_rax_bytes()
+                bi = 0
+                while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+            } else if op == SH_OP_FIELD_GET {
+                let p0 = x64b_pop_reg_bytes(0)
+                let mut bi = 0
+                while bi < len(p0) { code = append(code, p0[bi]); bi = bi + 1 }
+                code = append(code, 0x48); code = append(code, 0x8B); code = append(code, 0x80)
+                let db = x64b_u32_bytes(ins.a * 8)
+                bi = 0
+                while bi < len(db) { code = append(code, db[bi]); bi = bi + 1 }
+                let pb = x64b_push_rax_bytes()
+                bi = 0
+                while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+            } else if op == SH_OP_FIELD_SET {
+                let p0 = x64b_pop_reg_bytes(0)
+                let mut bi = 0
+                while bi < len(p0) { code = append(code, p0[bi]); bi = bi + 1 }
+                let p1 = x64b_pop_reg_bytes(1)
+                bi = 0
+                while bi < len(p1) { code = append(code, p1[bi]); bi = bi + 1 }
+                code = append(code, 0x48); code = append(code, 0x89); code = append(code, 0x81)
+                let db = x64b_u32_bytes(ins.a * 8)
+                bi = 0
+                while bi < len(db) { code = append(code, db[bi]); bi = bi + 1 }
+            } else if op == SH_OP_CALL_RT and ins.a == SH_RT_BLACK_BOX {
+                // Zero-cost inline barrier
+            } else if op == SH_OP_CALL_USER or op == SH_OP_CALL_RT or op == SH_OP_CALL_EXTERN {
+                let argc = ins.b
+                if argc <= max_reg_args {
+                    let mut k = argc - 1
+                    while k >= 0 {
+                        let pk = x64b_pop_reg_bytes(x64b_arg_reg(k, is_win64))
+                        let mut bi = 0
+                        while bi < len(pk) { code = append(code, pk[bi]); bi = bi + 1 }
+                        k = k - 1
+                    }
+                    if shadow > 0 { code = append(code, 0x48); code = append(code, 0x83); code = append(code, 0xEC); code = append(code, shadow) }
+                    code = append(code, 0xE8)
+                    let c_off = len(code)
+                    code = append(code, 0); code = append(code, 0); code = append(code, 0); code = append(code, 0)
+                    if op == SH_OP_CALL_USER {
+                        user_call_sites = append(user_call_sites, c_off)
+                        user_call_targets = append(user_call_targets, ins.a)
+                    } else if op == SH_OP_CALL_EXTERN {
+                        relocs = append(relocs, ShX64Reloc { byte_off: c_off, rtype: SH_X64_RELOC_PLT32, sym_idx: ext_sym_base + ins.a, addend: reloc_addend })
+                    } else {
+                        relocs = append(relocs, ShX64Reloc { byte_off: c_off, rtype: SH_X64_RELOC_PLT32, sym_idx: rt_sym_base + ins.a, addend: reloc_addend })
+                    }
+                    if shadow > 0 { code = append(code, 0x48); code = append(code, 0x83); code = append(code, 0xC4); code = append(code, shadow) }
+                    let pb = x64b_push_rax_bytes()
+                    let mut bi = 0
+                    while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+                } else {
+                    code = append(code, 0x49); code = append(code, 0x89); code = append(code, 0xE2)
+                    let mut k = 0
+                    while k < max_reg_args {
+                        let lb = x64b_load_r10_disp_bytes(x64b_arg_reg(k, is_win64), (argc - 1 - k) * 16)
+                        let mut bi = 0
+                        while bi < len(lb) { code = append(code, lb[bi]); bi = bi + 1 }
+                        k = k + 1
+                    }
+                    let extra = argc - max_reg_args
+                    let mut stack_bytes = shadow + extra * 8
+                    if stack_bytes % 16 != 0 { stack_bytes = stack_bytes + 8 }
+                    code = append(code, 0x48); code = append(code, 0x81); code = append(code, 0xEC)
+                    let sb = x64b_u32_bytes(stack_bytes)
+                    let mut bi = 0
+                    while bi < len(sb) { code = append(code, sb[bi]); bi = bi + 1 }
+                    k = max_reg_args
+                    while k < argc {
+                        let lb = x64b_load_r10_disp_bytes(0, (argc - 1 - k) * 16)
+                        bi = 0
+                        while bi < len(lb) { code = append(code, lb[bi]); bi = bi + 1 }
+                        code = append(code, 0x48); code = append(code, 0x89); code = append(code, 0x84); code = append(code, 0x24)
+                        let db = x64b_u32_bytes(shadow + (k - max_reg_args) * 8)
+                        bi = 0
+                        while bi < len(db) { code = append(code, db[bi]); bi = bi + 1 }
+                        k = k + 1
+                    }
+                    code = append(code, 0xE8)
+                    let c_off = len(code)
+                    code = append(code, 0); code = append(code, 0); code = append(code, 0); code = append(code, 0)
+                    if op == SH_OP_CALL_USER {
+                        user_call_sites = append(user_call_sites, c_off)
+                        user_call_targets = append(user_call_targets, ins.a)
+                    } else if op == SH_OP_CALL_EXTERN {
+                        relocs = append(relocs, ShX64Reloc { byte_off: c_off, rtype: SH_X64_RELOC_PLT32, sym_idx: ext_sym_base + ins.a, addend: reloc_addend })
+                    } else {
+                        relocs = append(relocs, ShX64Reloc { byte_off: c_off, rtype: SH_X64_RELOC_PLT32, sym_idx: rt_sym_base + ins.a, addend: reloc_addend })
+                    }
+                    let total_pop = stack_bytes + argc * 16
+                    code = append(code, 0x48); code = append(code, 0x81); code = append(code, 0xC4)
+                    let tb = x64b_u32_bytes(total_pop)
+                    bi = 0
+                    while bi < len(tb) { code = append(code, tb[bi]); bi = bi + 1 }
+                    let pb = x64b_push_rax_bytes()
+                    bi = 0
+                    while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+                }
+            } else if op == SH_OP_ADDR_FN {
+                // lea rax, [rip + 0]
+                code = append(code, 0x48); code = append(code, 0x8D); code = append(code, 0x05)
+                let a_off = len(code)
+                code = append(code, 0); code = append(code, 0); code = append(code, 0); code = append(code, 0)
+                relocs = append(relocs, ShX64Reloc { byte_off: a_off, rtype: SH_X64_RELOC_PC32, sym_idx: fn_sym_base + ins.a, addend: reloc_addend })
+                let pb = x64b_push_rax_bytes()
+                let mut bi = 0
+                while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+            } else if op == SH_OP_CALL_INDIRECT {
+                let argc = ins.a
+                if argc <= max_reg_args {
+                    let mut k = argc - 1
+                    while k >= 0 {
+                        let pk = x64b_pop_reg_bytes(x64b_arg_reg(k, is_win64))
+                        let mut bi = 0
+                        while bi < len(pk) { code = append(code, pk[bi]); bi = bi + 1 }
+                        k = k - 1
+                    }
+                    // pop fn_ptr into r11 (reg 11)
+                    let pfn = x64b_pop_reg_bytes(11)
+                    let mut bi = 0
+                    while bi < len(pfn) { code = append(code, pfn[bi]); bi = bi + 1 }
+                    if shadow > 0 { code = append(code, 0x48); code = append(code, 0x83); code = append(code, 0xEC); code = append(code, shadow) }
+                    // call *%r11 (41 FF D3)
+                    code = append(code, 0x41); code = append(code, 0xFF); code = append(code, 0xD3)
+                    if shadow > 0 { code = append(code, 0x48); code = append(code, 0x83); code = append(code, 0xC4); code = append(code, shadow) }
+                    let pb = x64b_push_rax_bytes()
+                    bi = 0
+                    while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+                } else {
+                    code = append(code, 0x49); code = append(code, 0x89); code = append(code, 0xE2)
+                    let mut k = 0
+                    while k < max_reg_args {
+                        let lb = x64b_load_r10_disp_bytes(x64b_arg_reg(k, is_win64), (argc - 1 - k) * 16)
+                        let mut bi = 0
+                        while bi < len(lb) { code = append(code, lb[bi]); bi = bi + 1 }
+                        k = k + 1
+                    }
+                    let lfn = x64b_load_r10_disp_bytes(11, argc * 16)
+                    let mut bi = 0
+                    while bi < len(lfn) { code = append(code, lfn[bi]); bi = bi + 1 }
+                    let extra = argc - max_reg_args
+                    let mut stack_bytes = shadow + extra * 8
+                    if stack_bytes % 16 != 0 { stack_bytes = stack_bytes + 8 }
+                    code = append(code, 0x48); code = append(code, 0x81); code = append(code, 0xEC)
+                    let sb = x64b_u32_bytes(stack_bytes)
+                    bi = 0
+                    while bi < len(sb) { code = append(code, sb[bi]); bi = bi + 1 }
+                    k = max_reg_args
+                    while k < argc {
+                        let lb = x64b_load_r10_disp_bytes(0, (argc - 1 - k) * 16)
+                        bi = 0
+                        while bi < len(lb) { code = append(code, lb[bi]); bi = bi + 1 }
+                        code = append(code, 0x48); code = append(code, 0x89); code = append(code, 0x84); code = append(code, 0x24)
+                        let db = x64b_u32_bytes(shadow + (k - max_reg_args) * 8)
+                        bi = 0
+                        while bi < len(db) { code = append(code, db[bi]); bi = bi + 1 }
+                        k = k + 1
+                    }
+                    code = append(code, 0x41); code = append(code, 0xFF); code = append(code, 0xD3)
+                    let total_pop = stack_bytes + (argc + 1) * 16
+                    code = append(code, 0x48); code = append(code, 0x81); code = append(code, 0xC4)
+                    let tb = x64b_u32_bytes(total_pop)
+                    bi = 0
+                    while bi < len(tb) { code = append(code, tb[bi]); bi = bi + 1 }
+                    let pb = x64b_push_rax_bytes()
+                    bi = 0
+                    while bi < len(pb) { code = append(code, pb[bi]); bi = bi + 1 }
+                }
+            } else if op == SH_OP_RET {
+                let p0 = x64b_pop_reg_bytes(0)
+                let mut bi = 0
+                while bi < len(p0) { code = append(code, p0[bi]); bi = bi + 1 }
+                code = append(code, 0x48); code = append(code, 0x89); code = append(code, 0xEC)
+                code = append(code, 0x5D); code = append(code, 0xC3)
+            } else if op == SH_OP_RET_VOID {
+                code = append(code, 0x31); code = append(code, 0xC0)
+                code = append(code, 0x48); code = append(code, 0x89); code = append(code, 0xEC)
+                code = append(code, 0x5D); code = append(code, 0xC3)
+            }
+            ii = ii + 1
+        }
+
+        let mut p_i = 0
+        while p_i < len(patch_off) {
+            let off = patch_off[p_i]
+            let delta = label_pos[patch_lbl[p_i]] - (off + 4)
+            code[off] = delta & 0xFF
+            code[off + 1] = (delta >> 8) & 0xFF
+            code[off + 2] = (delta >> 16) & 0xFF
+            code[off + 3] = (delta >> 24) & 0xFF
+            p_i = p_i + 1
+        }
+
+        fi = fi + 1
+    }
+
+    let mut uc = 0
+    while uc < len(user_call_sites) {
+        let off = user_call_sites[uc]
+        let delta = fn_starts[user_call_targets[uc]] - (off + 4)
+        code[off] = delta & 0xFF
+        code[off + 1] = (delta >> 8) & 0xFF
+        code[off + 2] = (delta >> 16) & 0xFF
+        code[off + 3] = (delta >> 24) & 0xFF
+        uc = uc + 1
+    }
+
+    return ShX64Build {
+        code: code,
+        fn_starts: fn_starts,
+        relocs: relocs,
+        rodata: builder_string(ro),
+        str_offsets: str_offsets,
+        ok: true,
+        error: "",
+    }
+}
+
+fn sh_build_elf_x64(prog: ShProgram) -> CodegenResult {
+    let n_str = len(prog.strings)
+    let n_fn = len(prog.fns)
+    let n_rt = SH_RT_COUNT
+    let n_ext = len(prog.externs)
+
+    let str_sym_base = 1
+    let fn_sym_base = 1 + n_str
+    let rt_sym_base = 1 + n_str + n_fn
+    let ext_sym_base = 1 + n_str + n_fn + n_rt
+    let total_syms = 1 + n_str + n_fn + n_rt + n_ext
+
+    let built = sh_emit_x64_code(prog, str_sym_base, fn_sym_base, rt_sym_base, ext_sym_base, false)
+    if not built.ok {
+        return CodegenResult { ok: false, error: built.error, object_bytes: "" }
+    }
+
+    let text_len = len(built.code)
+    let rodata_len = str_len(built.rodata)
+    let nreloc = len(built.relocs)
+
+    let shstr = str_builder()
+    builder_write_byte(shstr, byte(0))
+    let sh_text_name = builder_len(shstr); builder_write(shstr, ".text"); builder_write_byte(shstr, byte(0))
+    let sh_rodata_name = builder_len(shstr); builder_write(shstr, ".rodata"); builder_write_byte(shstr, byte(0))
+    let sh_rela_name = builder_len(shstr); builder_write(shstr, ".rela.text"); builder_write_byte(shstr, byte(0))
+    let sh_symtab_name = builder_len(shstr); builder_write(shstr, ".symtab"); builder_write_byte(shstr, byte(0))
+    let sh_strtab_name = builder_len(shstr); builder_write(shstr, ".strtab"); builder_write_byte(shstr, byte(0))
+    let sh_shstrtab_name = builder_len(shstr); builder_write(shstr, ".shstrtab"); builder_write_byte(shstr, byte(0))
+    let shstr_bytes = builder_string(shstr)
+
+    let strtab = str_builder()
+    builder_write_byte(strtab, byte(0))
+    let mut str_sym_strx = make([]int, n_str, n_str)
+    let mut i = 0
+    while i < n_str {
+        str_sym_strx[i] = builder_len(strtab)
+        builder_write(strtab, ".Lstr_" + format_int(i))
+        builder_write_byte(strtab, byte(0))
+        i = i + 1
+    }
+    let mut fn_sym_strx = make([]int, n_fn, n_fn)
+    i = 0
+    while i < n_fn {
+        fn_sym_strx[i] = builder_len(strtab)
+        if i == prog.main_fn {
+            builder_write(strtab, "mako_main")
+        } else {
+            builder_write(strtab, "mako_fn_" + prog.fns[i].name)
+        }
+        builder_write_byte(strtab, byte(0))
+        i = i + 1
+    }
+    let mut rt_sym_strx = make([]int, n_rt, n_rt)
+    i = 0
+    while i < n_rt {
+        rt_sym_strx[i] = builder_len(strtab)
+        builder_write(strtab, sh_rt_name(i))
+        builder_write_byte(strtab, byte(0))
+        i = i + 1
+    }
+    let mut ext_sym_strx = make([]int, n_ext, n_ext)
+    i = 0
+    while i < n_ext {
+        ext_sym_strx[i] = builder_len(strtab)
+        builder_write(strtab, prog.externs[i].name)
+        builder_write_byte(strtab, byte(0))
+        i = i + 1
+    }
+    let strtab_bytes = builder_string(strtab)
+
+    let text_off = 64
+    let mut rodata_off = text_off + text_len
+    if rodata_off % 8 != 0 { rodata_off = rodata_off + (8 - (rodata_off % 8)) }
+    let mut rela_off = rodata_off + rodata_len
+    if rela_off % 8 != 0 { rela_off = rela_off + (8 - (rela_off % 8)) }
+    let rela_size = nreloc * 24
+    let symtab_off = rela_off + rela_size
+    let symtab_size = total_syms * 24
+    let strtab_off = symtab_off + symtab_size
+    let strtab_len = str_len(strtab_bytes)
+    let shstrtab_off = strtab_off + strtab_len
+    let shstrtab_len = str_len(shstr_bytes)
+    let mut shoff = shstrtab_off + shstrtab_len
+    if shoff % 8 != 0 { shoff = shoff + (8 - (shoff % 8)) }
+
+    let obj = str_builder()
+    codegen_emit_str_hex_byte(obj, 0x7f)
+    builder_write(obj, "ELF")
+    codegen_emit_str_hex_byte(obj, 2)
+    codegen_emit_str_hex_byte(obj, 1)
+    codegen_emit_str_hex_byte(obj, 1)
+    codegen_emit_str_hex_byte(obj, 0)
+    let mut z = 0
+    while z < 8 { codegen_emit_str_hex_byte(obj, 0); z = z + 1 }
+    codegen_emit_u16(obj, ELF_TYPE_RELOC)
+    codegen_emit_u16(obj, ELF_MACHINE_X86_64)
+    codegen_emit_u32(obj, ELF_VERSION)
+    codegen_emit_u64(obj, 0)
+    codegen_emit_u64(obj, 0)
+    codegen_emit_u64(obj, shoff)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u16(obj, 64)
+    codegen_emit_u16(obj, 0)
+    codegen_emit_u16(obj, 0)
+    codegen_emit_u16(obj, 64)
+    codegen_emit_u16(obj, 7)
+    codegen_emit_u16(obj, 6)
+
+    i = 0
+    while i < text_len { builder_write_byte(obj, byte(built.code[i])); i = i + 1 }
+    while builder_len(obj) < rodata_off { builder_write_byte(obj, byte(0)) }
+    builder_write(obj, built.rodata)
+    while builder_len(obj) < rela_off { builder_write_byte(obj, byte(0)) }
+
+    i = 0
+    while i < nreloc {
+        let r = built.relocs[i]
+        codegen_emit_u64(obj, r.byte_off)
+        codegen_emit_u64(obj, (r.sym_idx << 32) | r.rtype)
+        sh_emit_le_signed(obj, r.addend, 8)
+        i = i + 1
+    }
+
+    codegen_emit_u32(obj, 0); codegen_emit_u32(obj, 0); codegen_emit_u64(obj, 0); codegen_emit_u64(obj, 0)
+    i = 0
+    while i < n_str {
+        codegen_emit_u32(obj, str_sym_strx[i])
+        builder_write_byte(obj, byte(1))
+        builder_write_byte(obj, byte(0))
+        codegen_emit_u16(obj, 2)
+        codegen_emit_u64(obj, built.str_offsets[i])
+        codegen_emit_u64(obj, str_len(prog.strings[i]) + 1)
+        i = i + 1
+    }
+    i = 0
+    while i < n_fn {
+        codegen_emit_u32(obj, fn_sym_strx[i])
+        builder_write_byte(obj, byte(0x12))
+        builder_write_byte(obj, byte(0))
+        codegen_emit_u16(obj, 1)
+        codegen_emit_u64(obj, built.fn_starts[i])
+        codegen_emit_u64(obj, 0)
+        i = i + 1
+    }
+    i = 0
+    while i < n_rt {
+        codegen_emit_u32(obj, rt_sym_strx[i])
+        builder_write_byte(obj, byte(0x10))
+        builder_write_byte(obj, byte(0))
+        codegen_emit_u16(obj, 0)
+        codegen_emit_u64(obj, 0)
+        codegen_emit_u64(obj, 0)
+        i = i + 1
+    }
+    i = 0
+    while i < n_ext {
+        codegen_emit_u32(obj, ext_sym_strx[i])
+        builder_write_byte(obj, byte(0x10))
+        builder_write_byte(obj, byte(0))
+        codegen_emit_u16(obj, 0)
+        codegen_emit_u64(obj, 0)
+        codegen_emit_u64(obj, 0)
+        i = i + 1
+    }
+
+    builder_write(obj, strtab_bytes)
+    builder_write(obj, shstr_bytes)
+    while builder_len(obj) < shoff { builder_write_byte(obj, byte(0)) }
+
+    codegen_emit_elf_section_header(obj, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    codegen_emit_elf_section_header(obj, sh_text_name, ELF_SHT_PROGBITS, ELF_SHF_ALLOC_EXECINSTR, 0, text_off, text_len, 0, 0, 16, 0)
+    codegen_emit_elf_section_header(obj, sh_rodata_name, ELF_SHT_PROGBITS, ELF_SHF_ALLOC, 0, rodata_off, rodata_len, 0, 0, 8, 0)
+    codegen_emit_elf_section_header(obj, sh_rela_name, 4, 0x40, 0, rela_off, rela_size, 4, 1, 8, 24)
+    codegen_emit_elf_section_header(obj, sh_symtab_name, ELF_SHT_SYMTAB, 0, 0, symtab_off, symtab_size, 5, fn_sym_base, 8, 24)
+    codegen_emit_elf_section_header(obj, sh_strtab_name, ELF_SHT_STRTAB, 0, 0, strtab_off, strtab_len, 0, 0, 1, 0)
+    codegen_emit_elf_section_header(obj, sh_shstrtab_name, ELF_SHT_STRTAB, 0, 0, shstrtab_off, shstrtab_len, 0, 0, 1, 0)
+
+    return CodegenResult { ok: true, error: "", object_bytes: builder_string(obj) }
+}
+
+fn sh_build_object(prog: ShProgram) -> CodegenResult {
+    let platform = codegen_host_platform()
+    if platform == PLATFORM_DARWIN { return sh_build_macho_arm64(prog) }
+    if platform == PLATFORM_LINUX { return sh_build_elf_arm64(prog) }
+    if platform == PLATFORM_LINUX_X64 { return sh_build_elf_x64(prog) }
+    if platform == PLATFORM_WINDOWS { return sh_build_coff_x64(prog) }
+    return CodegenResult { ok: false, error: "makoc build: unsupported platform", object_bytes: "" }
+}

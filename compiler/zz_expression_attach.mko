@@ -75,17 +75,101 @@ fn attach_statement_expressions(source: string, tokens: []Token, statements: []S
     let mut attached = 0
     let mut i = 0
     while i < len(out_statements) {
-        let bounds = statement_expression_bounds(tokens, out_statements[i])
-        if len(bounds) == 2 {
-            let parsed = if bounds[1] == bounds[0] + 1 {
-                parse_atom(source, tokens, bounds[0], out_expressions)
-            } else {
-                parse_expression(source, tokens, bounds[0], out_expressions, 0)
+        let stmt = out_statements[i]
+        let s_start = stmt.token_start
+        let mut s_end = stmt.token_end
+        while s_end > s_start and tokens[s_end - 1].kind == TK_SEMICOLON {
+            s_end = s_end - 1
+        }
+        let mut b0 = -1
+        let mut b1 = -1
+        if stmt.kind == STMT_RETURN {
+            if s_start + 1 < s_end {
+                b0 = s_start + 1
+                b1 = s_end
             }
-            if parsed.ok and parsed.next == bounds[1] {
-                out_expressions = clone_expr_nodes(parsed.nodes)
+        } else if stmt.kind == STMT_IF or stmt.kind == STMT_WHILE {
+            let mut bi = s_start + 1
+            while bi < s_end and tokens[bi].kind != TK_LBRACE {
+                bi = bi + 1
+            }
+            if bi < s_end and bi > s_start + 1 {
+                b0 = s_start + 1
+                b1 = bi
+            }
+        } else if stmt.kind == STMT_LET or stmt.kind == STMT_EXPR {
+            let mut parens = 0
+            let mut brackets = 0
+            let mut braces = 0
+            let mut op_idx = -1
+            let mut scan = s_start
+            while scan < s_end {
+                let kind = tokens[scan].kind
+                if kind == TK_LPAREN { parens = parens + 1 }
+                if kind == TK_RPAREN { parens = parens - 1 }
+                if kind == TK_LBRACKET { brackets = brackets + 1 }
+                if kind == TK_RBRACKET { brackets = brackets - 1 }
+                if kind == TK_LBRACE { braces = braces + 1 }
+                if kind == TK_RBRACE { braces = braces - 1 }
+                if parens == 0 and brackets == 0 and braces == 0 and (
+                    kind == TK_ASSIGN or kind == TK_COLON_ASSIGN or kind == TK_PLUS_EQ or
+                    kind == TK_MINUS_EQ or kind == TK_STAR_EQ or kind == TK_SLASH_EQ or
+                    kind == TK_PERCENT_EQ
+                ) {
+                    op_idx = scan
+                    break
+                }
+                scan = scan + 1
+            }
+            if op_idx >= 0 and op_idx + 1 < s_end {
+                b0 = op_idx + 1
+                b1 = s_end
+            } else if stmt.kind == STMT_EXPR and s_start < s_end {
+                b0 = s_start
+                b1 = s_end
+            }
+        }
+        if b0 >= 0 and b1 > b0 {
+            let tok_offset = b0
+            let span_len = b1 - tok_offset
+            let mut sub_tokens = make([]Token, 0, span_len + 1)
+            let mut ti = tok_offset
+            while ti < b1 {
+                sub_tokens = append(sub_tokens, tokens[ti])
+                ti = ti + 1
+            }
+            sub_tokens = append(sub_tokens, Token { kind: TK_EOF, start: 0, end: 0, line: 0, col: 0 })
+            let local_arena = make([]ExprNode, 0, 16)
+            let parsed = if span_len == 1 {
+                parse_atom(source, sub_tokens, 0, local_arena)
+            } else {
+                parse_expression(source, sub_tokens, 0, local_arena, 0)
+            }
+            if parsed.ok and parsed.next == span_len {
+                let base = len(out_expressions)
+                let mut k = 0
+                while k < len(parsed.nodes) {
+                    let node = parsed.nodes[k]
+                    let mut new_left = node.left
+                    let mut new_right = node.right
+                    if node.kind == EXPR_TYPE_REF {
+                        if new_left >= 0 { new_left = new_left + tok_offset }
+                    } else if new_left >= 0 {
+                        new_left = new_left + base
+                    }
+                    if new_right >= 0 {
+                        new_right = new_right + base
+                    }
+                    out_expressions = append(out_expressions, ExprNode {
+                        kind: node.kind,
+                        token: node.token + tok_offset,
+                        left: new_left,
+                        right: new_right,
+                    })
+                    k = k + 1
+                }
                 let mut statement = out_statements[i]
-                statement.expr_root = parsed.root
+                statement.expr_root = parsed.root + base
                 out_statements[i] = statement
                 attached = attached + 1
             }

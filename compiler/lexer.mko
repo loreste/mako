@@ -126,6 +126,10 @@ fn is_digit(c: int) -> bool {
     return c >= 48 and c <= 57
 }
 
+fn is_hex_digit(c: int) -> bool {
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)
+}
+
 fn is_alpha(c: int) -> bool {
     return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
 }
@@ -205,6 +209,7 @@ fn operator_width(c: int, next: int, kind: int, source: string, pos: int, n: int
     if c == 43 and next == 43 { return 2 }
     if c == 45 and next == 45 { return 2 }
     if c == 45 and next == 62 { return 2 }
+    if c == 61 and next == 62 { return 2 }
     if c == 60 and next == 60 { return 2 }
     if c == 62 and next == 62 { return 2 }
     if c == 124 and next == 124 { return 2 }
@@ -307,18 +312,34 @@ fn lex_source(source: string) -> LexResult {
         if is_digit(c) {
             pos = pos + 1
             col = col + 1
-            while pos < n and is_digit(str_byte_at(source, pos)) {
-                pos = pos + 1
-                col = col + 1
-            }
             let mut kind = TK_INT
-            if pos + 1 < n and str_byte_at(source, pos) == 46 and is_digit(str_byte_at(source, pos + 1)) {
-                kind = TK_FLOAT
+            if c == 48 and pos < n and (str_byte_at(source, pos) == 120 or str_byte_at(source, pos) == 88) {
                 pos = pos + 1
                 col = col + 1
-                while pos < n and is_digit(str_byte_at(source, pos)) {
+                while pos < n and (is_hex_digit(str_byte_at(source, pos)) or str_byte_at(source, pos) == 95) {
                     pos = pos + 1
                     col = col + 1
+                }
+            } else if c == 48 and pos < n and (str_byte_at(source, pos) == 98 or str_byte_at(source, pos) == 66 or str_byte_at(source, pos) == 111 or str_byte_at(source, pos) == 79) {
+                pos = pos + 1
+                col = col + 1
+                while pos < n and (is_digit(str_byte_at(source, pos)) or str_byte_at(source, pos) == 95) {
+                    pos = pos + 1
+                    col = col + 1
+                }
+            } else {
+                while pos < n and (is_digit(str_byte_at(source, pos)) or str_byte_at(source, pos) == 95) {
+                    pos = pos + 1
+                    col = col + 1
+                }
+                if pos + 1 < n and str_byte_at(source, pos) == 46 and is_digit(str_byte_at(source, pos + 1)) {
+                    kind = TK_FLOAT
+                    pos = pos + 1
+                    col = col + 1
+                    while pos < n and (is_digit(str_byte_at(source, pos)) or str_byte_at(source, pos) == 95) {
+                        pos = pos + 1
+                        col = col + 1
+                    }
                 }
             }
             tokens = append(tokens, Token { kind: kind, start: start, end: pos, line: start_line, col: start_col })

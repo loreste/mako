@@ -1,0 +1,810 @@
+// Target-independent IR optimizer for `makoc build`.
+//
+// Runs constant folding, algebraic simplification, dead-code elimination,
+// extern call devirtualization, and superinstruction fusion (`ADD_LOCAL_CONST`,
+// `LOAD_ADD_CONST`, `CMP_JZ`) over every function in `ShProgram`.
+
+fn sh_opt_is_cmp(bop: int) -> bool {
+    return bop == SH_BIN_EQ or bop == SH_BIN_NE or
+        bop == SH_BIN_LT or bop == SH_BIN_LE or
+        bop == SH_BIN_GT or bop == SH_BIN_GE
+}
+
+fn sh_opt_eval_bin(bop: int, a: int, b: int) -> []int {
+    if bop == SH_BIN_ADD { return [1, a + b] }
+    if bop == SH_BIN_SUB { return [1, a - b] }
+    if bop == SH_BIN_MUL { return [1, a * b] }
+    if bop == SH_BIN_DIV and b != 0 { return [1, a / b] }
+    if bop == SH_BIN_MOD and b != 0 { return [1, a % b] }
+    if bop == SH_BIN_BITOR { return [1, a | b] }
+    if bop == SH_BIN_BITAND { return [1, a & b] }
+    if bop == SH_BIN_BITXOR { return [1, a ^ b] }
+    if bop == SH_BIN_SHL { return [1, a << b] }
+    if bop == SH_BIN_SHR { return [1, a >> b] }
+    if bop == SH_BIN_EQ { return [1, if a == b { 1 } else { 0 }] }
+    if bop == SH_BIN_NE { return [1, if a != b { 1 } else { 0 }] }
+    if bop == SH_BIN_LT { return [1, if a < b { 1 } else { 0 }] }
+    if bop == SH_BIN_LE { return [1, if a <= b { 1 } else { 0 }] }
+    if bop == SH_BIN_GT { return [1, if a > b { 1 } else { 0 }] }
+    if bop == SH_BIN_GE { return [1, if a >= b { 1 } else { 0 }] }
+    return [0, 0]
+}
+
+// Scalar Replacement of Aggregates (SROA):
+// Promotes non-escaping small struct locals (`nfields <= 4`) whose every read
+// is an immediate `FIELD_GET` into plain scalar local slots (which then live
+// in hardware callee-saved registers with zero heap allocation).
+fn sh_opt_sroa_try(buf_in: []ShInst, param_count: int, local_count: int) -> []int {
+    // Returns [alloc_pos, store_pos, target_slot, nfields] or [-1]
+    let n = len(buf_in)
+    let mut p = 0
+    while p < n {
+        if buf_in[p].op == SH_OP_STRUCT_ALLOC and buf_in[p].a >= 1 and buf_in[p].a <= 4 {
+            let nf = buf_in[p].a
+            let mut q = p + 1
+            let mut written_mask = 0
+            let mut valid = true
+            let mut ok_init = true
+            while q < n and buf_in[q].op == SH_OP_DUP {
+                q = q + 1
+                // Scan pure value expression until matching FIELD_SET
+                let mut depth = 0
+                let mut found_set = false
+                while q < n {
+                    let op = buf_in[q].op
+                    if op == SH_OP_LABEL or op == SH_OP_JMP or op == SH_OP_JZ or op == SH_OP_JNZ or op == SH_OP_CMP_JZ or op == SH_OP_RET or op == SH_OP_RET_VOID or op == SH_OP_STORE_LOCAL {
+                        ok_init = false
+                        break
+                    }
+                    if op == SH_OP_FIELD_SET and depth == 1 {
+                        let fidx = buf_in[q].a
+                        if fidx < 0 or fidx >= nf { ok_init = false; break }
+                        written_mask = written_mask | (1 << fidx)
+                        found_set = true
+                        q = q + 1
+                        break
+                    }
+                    // Track eval stack delta of value expression
+                    if op == SH_OP_CONST_INT or op == SH_OP_CONST_STR or op == SH_OP_CONST_FLOAT or op == SH_OP_LOAD_LOCAL or op == SH_OP_LOAD_ADD_CONST or op == SH_OP_DUP or op == SH_OP_STRUCT_ALLOC or op == SH_OP_ADDR_FN {
+                        depth = depth + 1
+                    } else if op == SH_OP_DROP {
+                        depth = depth - 1
+                    } else if op == SH_OP_BINARY {
+                        depth = depth - 1
+                    } else if op == SH_OP_CALL_USER or op == SH_OP_CALL_RT or op == SH_OP_CALL_EXTERN {
+                        depth = depth - buf_in[q].b + 1
+                    } else if op == SH_OP_CALL_INDIRECT {
+                        depth = depth - buf_in[q].a
+                    } else if op == SH_OP_FIELD_SET {
+                        depth = depth - 2
+                    }
+                    q = q + 1
+                }
+                if not ok_init or not found_set { valid = false; break }
+            }
+            let full_mask = (1 << nf) - 1
+            if valid and written_mask == full_mask and q < n and buf_in[q].op == SH_OP_STORE_LOCAL {
+                let s = buf_in[q].a
+                if s >= param_count and s < local_count {
+                    // Verify `s` is never stored elsewhere and only read via `LOAD_LOCAL s; FIELD_GET f`
+                    let mut safe = true
+                    let mut r = 0
+                    while r < n {
+                        let ins = buf_in[r]
+                        if ins.op == SH_OP_STORE_LOCAL and ins.a == s and r != q { safe = false; break }
+                        if (ins.op == SH_OP_ADD_LOCAL_CONST or ins.op == SH_OP_LOAD_ADD_CONST) and ins.a == s { safe = false; break }
+                        if ins.op == SH_OP_LOAD_LOCAL and ins.a == s {
+                            if r + 1 >= n or buf_in[r + 1].op != SH_OP_FIELD_GET or buf_in[r + 1].a < 0 or buf_in[r + 1].a >= nf {
+                                safe = false
+                                break
+                            }
+                        }
+                        r = r + 1
+                    }
+                    if safe {
+                        return [p, q, s, nf]
+                    }
+                }
+            }
+        }
+        p = p + 1
+    }
+    return [-1]
+}
+
+fn sh_opt_apply_sroa(buf_in: []ShInst, alloc_p: int, store_p: int, s: int, base_slot: int) -> []ShInst {
+    let n = len(buf_in)
+    let mut out = make([]ShInst, 0, n)
+    let mut i = 0
+    while i < n {
+        if i == alloc_p {
+            // Rewrite `[alloc_p + 1 .. store_p - 1]` removing outer DUPs and replacing outer FIELD_SET with STORE_LOCAL
+            let mut q = alloc_p + 1
+            while q < store_p {
+                if buf_in[q].op == SH_OP_DUP {
+                    q = q + 1
+                    let mut depth = 0
+                    while q < store_p {
+                        let ins = buf_in[q]
+                        let op = ins.op
+                        if op == SH_OP_FIELD_SET and depth == 1 {
+                            out = append(out, ShInst { op: SH_OP_STORE_LOCAL, a: base_slot + ins.a, b: 0 })
+                            q = q + 1
+                            break
+                        }
+                        out = append(out, ins)
+                        if op == SH_OP_CONST_INT or op == SH_OP_CONST_STR or op == SH_OP_CONST_FLOAT or op == SH_OP_LOAD_LOCAL or op == SH_OP_LOAD_ADD_CONST or op == SH_OP_DUP or op == SH_OP_STRUCT_ALLOC or op == SH_OP_ADDR_FN {
+                            depth = depth + 1
+                        } else if op == SH_OP_DROP or op == SH_OP_BINARY {
+                            depth = depth - 1
+                        } else if op == SH_OP_CALL_USER or op == SH_OP_CALL_RT or op == SH_OP_CALL_EXTERN {
+                            depth = depth - ins.b + 1
+                        } else if op == SH_OP_CALL_INDIRECT {
+                            depth = depth - ins.a
+                        } else if op == SH_OP_FIELD_SET {
+                            depth = depth - 2
+                        }
+                        q = q + 1
+                    }
+                } else {
+                    q = q + 1
+                }
+            }
+            i = store_p + 1
+            continue
+        }
+        if buf_in[i].op == SH_OP_LOAD_LOCAL and buf_in[i].a == s and i + 1 < n and buf_in[i + 1].op == SH_OP_FIELD_GET {
+            out = append(out, ShInst { op: SH_OP_LOAD_LOCAL, a: base_slot + buf_in[i + 1].a, b: 0 })
+            i = i + 2
+            continue
+        }
+        out = append(out, buf_in[i])
+        i = i + 1
+    }
+    return out
+}
+
+// Closure Capture SROA + Devirtualization:
+// Detects non-escaping local closures allocated via:
+//   ADDR_FN cfn_idx; CONST_INT ncaps; CALL_RT CLOSURE_ALLOC, 2;
+//   (DUP; <cap>; FIELD_SET 1+i) * ncaps; STORE_LOCAL f
+// where every use of `f` is `LOAD_LOCAL f; FIELD_GET 0; LOAD_LOCAL f; <args>; CALL_INDIRECT`.
+// Replaces heap closure allocation with scalar capture locals and direct inlining
+// when the closure body is a simple binary expression on arg0 + cap0.
+fn sh_opt_closure_try(buf_in: []ShInst, param_count: int, local_count: int) -> []int {
+    let n = len(buf_in)
+    let mut p = 0
+    while p + 3 < n {
+        if buf_in[p].op == SH_OP_ADDR_FN and
+            buf_in[p + 1].op == SH_OP_CONST_INT and buf_in[p + 1].a >= 0 and buf_in[p + 1].a <= 4 and
+            buf_in[p + 2].op == SH_OP_CALL_RT and buf_in[p + 2].a == SH_RT_CLOSURE_ALLOC {
+            let cfn_idx = buf_in[p].a
+            let ncaps = buf_in[p + 1].a
+            let mut q = p + 3
+            let mut cap_cnt = 0
+            let mut valid = true
+            while cap_cnt < ncaps {
+                if q + 2 < n and buf_in[q].op == SH_OP_DUP and
+                    buf_in[q + 1].op == SH_OP_LOAD_LOCAL and
+                    buf_in[q + 2].op == SH_OP_FIELD_SET and buf_in[q + 2].a == 1 + cap_cnt {
+                    q = q + 3
+                    cap_cnt = cap_cnt + 1
+                } else {
+                    valid = false
+                    break
+                }
+            }
+            if valid and q < n and buf_in[q].op == SH_OP_STORE_LOCAL {
+                let f_slot = buf_in[q].a
+                if f_slot >= param_count and f_slot < local_count {
+                    let mut safe = true
+                    let mut r = 0
+                    while r < n {
+                        let ins = buf_in[r]
+                        if ins.op == SH_OP_STORE_LOCAL and ins.a == f_slot and r != q { safe = false; break }
+                        if (ins.op == SH_OP_ADD_LOCAL_CONST or ins.op == SH_OP_LOAD_ADD_CONST) and ins.a == f_slot { safe = false; break }
+                        if ins.op == SH_OP_LOAD_LOCAL and ins.a == f_slot {
+                            if r + 2 < n and buf_in[r + 1].op == SH_OP_FIELD_GET and buf_in[r + 1].a == 0 and
+                                buf_in[r + 2].op == SH_OP_LOAD_LOCAL and buf_in[r + 2].a == f_slot {
+                                r = r + 3
+                                continue
+                            }
+                            safe = false
+                            break
+                        }
+                        r = r + 1
+                    }
+                    if safe {
+                        return [p, q, f_slot, cfn_idx, ncaps]
+                    }
+                }
+            }
+        }
+        p = p + 1
+    }
+    return [-1]
+}
+
+fn sh_opt_is_simple_1cap_bin(prog_insts: []ShInst, f: ShFnDef) -> []int {
+    if f.param_count != 2 or f.cap_count != 1 { return [0, 0, 0] }
+    if f.inst_count < 7 { return [0, 0, 0] }
+    let s = f.inst_start
+    if prog_insts[s].op != SH_OP_LOAD_LOCAL or prog_insts[s].a != 0 { return [0, 0, 0] }
+    if prog_insts[s + 1].op != SH_OP_FIELD_GET or prog_insts[s + 1].a != 1 { return [0, 0, 0] }
+    if prog_insts[s + 2].op != SH_OP_STORE_LOCAL or prog_insts[s + 2].a != 2 { return [0, 0, 0] }
+    if prog_insts[s + 5].op != SH_OP_BINARY { return [0, 0, 0] }
+    if prog_insts[s + 6].op != SH_OP_RET { return [0, 0, 0] }
+    if prog_insts[s + 3].op == SH_OP_LOAD_LOCAL and prog_insts[s + 3].a == 1 and
+        prog_insts[s + 4].op == SH_OP_LOAD_LOCAL and prog_insts[s + 4].a == 2 {
+        return [1, prog_insts[s + 5].a, 0]
+    }
+    if prog_insts[s + 3].op == SH_OP_LOAD_LOCAL and prog_insts[s + 3].a == 2 and
+        prog_insts[s + 4].op == SH_OP_LOAD_LOCAL and prog_insts[s + 4].a == 1 {
+        return [1, prog_insts[s + 5].a, 1]
+    }
+    return [0, 0, 0]
+}
+
+fn sh_opt_apply_inline_1cap(buf_in: []ShInst, alloc_p: int, store_p: int, f_slot: int, cap_dst: int, bop: int, swapped: int) -> []ShInst {
+    let n = len(buf_in)
+    let mut out = make([]ShInst, 0, n)
+    let mut i = 0
+    while i < n {
+        if i == alloc_p {
+            out = append(out, buf_in[alloc_p + 4])
+            out = append(out, ShInst { op: SH_OP_STORE_LOCAL, a: cap_dst, b: 0 })
+            i = store_p + 1
+            continue
+        }
+        if buf_in[i].op == SH_OP_LOAD_LOCAL and buf_in[i].a == f_slot and
+            i + 2 < n and buf_in[i + 1].op == SH_OP_FIELD_GET and buf_in[i + 1].a == 0 and
+            buf_in[i + 2].op == SH_OP_LOAD_LOCAL and buf_in[i + 2].a == f_slot {
+            let mut q = i + 3
+            let mut depth = 0
+            let mut call_pos = -1
+            while q < n {
+                let op = buf_in[q].op
+                if op == SH_OP_CALL_INDIRECT and buf_in[q].a == 2 and depth == 1 {
+                    call_pos = q
+                    break
+                }
+                if op == SH_OP_CONST_INT or op == SH_OP_CONST_STR or op == SH_OP_CONST_FLOAT or op == SH_OP_LOAD_LOCAL or op == SH_OP_LOAD_ADD_CONST or op == SH_OP_DUP or op == SH_OP_STRUCT_ALLOC or op == SH_OP_ADDR_FN {
+                    depth = depth + 1
+                } else if op == SH_OP_DROP or op == SH_OP_BINARY {
+                    depth = depth - 1
+                } else if op == SH_OP_CALL_USER or op == SH_OP_CALL_RT or op == SH_OP_CALL_EXTERN {
+                    depth = depth - buf_in[q].b + 1
+                } else if op == SH_OP_CALL_INDIRECT {
+                    depth = depth - buf_in[q].a
+                } else if op == SH_OP_FIELD_SET {
+                    depth = depth - 2
+                }
+                q = q + 1
+            }
+            if call_pos >= 0 {
+                if swapped == 1 {
+                    out = append(out, ShInst { op: SH_OP_LOAD_LOCAL, a: cap_dst, b: 0 })
+                }
+                let mut k = i + 3
+                while k < call_pos {
+                    out = append(out, buf_in[k])
+                    k = k + 1
+                }
+                if swapped == 0 {
+                    out = append(out, ShInst { op: SH_OP_LOAD_LOCAL, a: cap_dst, b: 0 })
+                }
+                out = append(out, ShInst { op: SH_OP_BINARY, a: bop, b: 0 })
+                i = call_pos + 1
+                continue
+            }
+        }
+        out = append(out, buf_in[i])
+        i = i + 1
+    }
+    return out
+}
+
+fn sh_opt_is_fresh_slice_rt(rt: int) -> bool {
+    return rt == SH_RT_SLICE_MAKE or rt == SH_RT_BYTES_FROM_STR or
+        rt == SH_RT_STR_SPLIT or rt == SH_RT_STR_FIELDS or
+        rt == SH_RT_READ_DIR or rt == SH_RT_ARGS or
+        rt == SH_RT_MAP_KEYS or rt == SH_RT_MAP_VALUES
+}
+
+fn sh_opt_is_fresh_str_rt(rt: int) -> bool {
+    return rt == SH_RT_STR_CONCAT or rt == SH_RT_SB_STRING or
+        rt == SH_RT_FORMAT_INT or rt == SH_RT_FORMAT_BOOL or rt == SH_RT_FORMAT_FLOAT or
+        rt == SH_RT_STR_SLICE or rt == SH_RT_STR_TO_LOWER or rt == SH_RT_STR_TO_UPPER or
+        rt == SH_RT_STR_REPEAT or rt == SH_RT_STR_REPLACE or
+        rt == SH_RT_STR_TRIM or rt == SH_RT_STR_TRIM_LEFT or rt == SH_RT_STR_TRIM_RIGHT or
+        rt == SH_RT_STR_TRIM_SPACE or rt == SH_RT_BASE64_ENCODE or rt == SH_RT_BASE64_DECODE or
+        rt == SH_RT_READ_FILE
+}
+
+fn sh_opt_is_readonly_consumer(kind: int, ins: ShInst, arg_idx: int) -> bool {
+    if ins.op == SH_OP_DROP { return true }
+    if ins.op != SH_OP_CALL_RT { return false }
+    let rt = ins.a
+    if kind == 1 {
+        // Slice: only non-escaping read/in-place ops (never DROP_SLICE so `hold` won't double-drop)
+        if arg_idx == 0 {
+            return rt == SH_RT_SLICE_LEN or rt == SH_RT_SLICE_CAP or
+                rt == SH_RT_SLICE_GET or rt == SH_RT_SLICE_SET or
+                rt == SH_RT_STR_JOIN
+        }
+        return false
+    }
+    if kind == 2 {
+        // Map: only non-escaping map operations (never DROP_MAP so `hold` won't double-drop)
+        if arg_idx == 0 {
+            return rt == SH_RT_MAP_LEN or
+                rt == SH_RT_MAP_HAS or rt == SH_RT_MAP_GET or
+                rt == SH_RT_MAP_SET or rt == SH_RT_MAP_DELETE or
+                rt == SH_RT_MAP_KEYS or rt == SH_RT_MAP_VALUES
+        }
+        return false
+    }
+    if kind == 3 {
+        // StrBuilder
+        if arg_idx == 0 {
+            return rt == SH_RT_SB_LEN or rt == SH_RT_SB_STRING or
+                rt == SH_RT_SB_WRITE or rt == SH_RT_SB_WRITE_BYTE
+        }
+        return false
+    }
+    if kind == 4 {
+        // String: read-only / copying operations (never retaining pointer in containers)
+        if rt == SH_RT_STR_LEN or rt == SH_RT_STR_BYTE_AT or rt == SH_RT_STR_SLICE or
+            rt == SH_RT_STR_CONCAT or rt == SH_RT_STR_EQ or rt == SH_RT_STR_NE or
+            rt == SH_RT_STR_COMPARE or rt == SH_RT_PRINT or
+            rt == SH_RT_STR_INDEX or rt == SH_RT_STR_LAST_INDEX or
+            rt == SH_RT_STR_CONTAINS or rt == SH_RT_STR_HAS_PREFIX or rt == SH_RT_STR_HAS_SUFFIX or
+            rt == SH_RT_STR_COUNT or rt == SH_RT_STR_TO_LOWER or rt == SH_RT_STR_TO_UPPER or
+            rt == SH_RT_STR_REPEAT or rt == SH_RT_STR_REPLACE or rt == SH_RT_STR_TRIM or
+            rt == SH_RT_STR_TRIM_LEFT or rt == SH_RT_STR_TRIM_RIGHT or rt == SH_RT_STR_TRIM_SPACE or
+            rt == SH_RT_STR_SPLIT or rt == SH_RT_STR_FIELDS or rt == SH_RT_STR_CUT or
+            rt == SH_RT_UTF8_DECODE_RUNE or rt == SH_RT_UTF8_DECODE_SIZE or rt == SH_RT_RUNE_COUNT or
+            rt == SH_RT_PARSE_INT or rt == SH_RT_PARSE_FLOAT or rt == SH_RT_BASE64_ENCODE or
+            rt == SH_RT_BASE64_DECODE or rt == SH_RT_BYTES_FROM_STR or rt == SH_RT_ASSERT_EQ_STR or
+            rt == SH_RT_FILE_EXISTS or rt == SH_RT_IS_DIR or rt == SH_RT_READ_DIR or
+            rt == SH_RT_READ_FILE or rt == SH_RT_WRITE_FILE or rt == SH_RT_ENV_GET or
+            rt == SH_RT_ENV_SET or rt == SH_RT_EXEC_RUN or rt == SH_RT_REMOVE_FILE {
+            return true
+        }
+        if (rt == SH_RT_SB_WRITE or rt == SH_RT_STR_JOIN or rt == SH_RT_MAP_GET or
+            rt == SH_RT_MAP_HAS or rt == SH_RT_MAP_DELETE) and arg_idx == 1 {
+            return true
+        }
+        return false
+    }
+    return false
+}
+
+fn sh_opt_drop_rt_for_kind(kind: int) -> int {
+    if kind == 1 { return SH_RT_DROP_SLICE }
+    if kind == 2 { return SH_RT_DROP_MAP }
+    if kind == 3 { return SH_RT_DROP_SB }
+    return SH_RT_DROP_STR
+}
+
+// General CFG-aware escape-safe heap drop insertion for non-escaping local
+// slices, maps, StrBuilders, and heap strings across reassignments and all
+// function exits (`RET` / `RET_VOID`).
+fn sh_opt_heap_drops(buf: []ShInst, param_count: int, local_count: int) -> []ShInst {
+    let n = len(buf)
+    if local_count <= param_count or n == 0 { return buf }
+    let mut kinds = make([]int, local_count, local_count)
+    let mut non_inplace_stores = make([]int, local_count, local_count)
+    let mut store_after_label = make([]int, local_count, local_count)
+    let mut inplace_store = make([]int, n, n)
+    let mut seen_label = false
+
+    // Pass 1: producer check
+    let mut i = 0
+    while i < n {
+        let ins = buf[i]
+        if ins.op == SH_OP_LABEL {
+            seen_label = true
+        } else if (ins.op == SH_OP_ADD_LOCAL_CONST or ins.op == SH_OP_LOAD_ADD_CONST) and ins.a >= 0 and ins.a < local_count {
+            kinds[ins.a] = -1
+        } else if ins.op == SH_OP_STORE_LOCAL and ins.a >= 0 and ins.a < local_count {
+            let s = ins.a
+            if s < param_count {
+                kinds[s] = -1
+            } else if kinds[s] >= 0 {
+                let mut pk = -1
+                let mut is_append = false
+                if i > 0 {
+                    let prev = buf[i - 1]
+                    if prev.op == SH_OP_CALL_RT {
+                        if sh_opt_is_fresh_slice_rt(prev.a) {
+                            pk = 1
+                        } else if prev.a == SH_RT_SLICE_APPEND {
+                            pk = 1
+                            is_append = true
+                        } else if prev.a == SH_RT_MAP_MAKE {
+                            pk = 2
+                        } else if prev.a == SH_RT_SB_NEW {
+                            pk = 3
+                        } else if sh_opt_is_fresh_str_rt(prev.a) {
+                            pk = 4
+                        }
+                    } else if prev.op == SH_OP_CONST_STR {
+                        pk = 4
+                    }
+                }
+                if pk < 0 {
+                    kinds[s] = -1
+                } else if kinds[s] == 0 {
+                    kinds[s] = pk
+                } else if kinds[s] != pk {
+                    kinds[s] = -1
+                }
+                if not is_append {
+                    non_inplace_stores[s] = non_inplace_stores[s] + 1
+                    if seen_label { store_after_label[s] = 1 }
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    // Pass 2: exact consumer escape analysis for every LOAD_LOCAL of candidate slots
+    i = 0
+    while i < n {
+        let ins = buf[i]
+        if ins.op == SH_OP_LOAD_LOCAL and ins.a >= param_count and ins.a < local_count and kinds[ins.a] > 0 {
+            let s = ins.a
+            let sk = kinds[s]
+            let mut depth = 0
+            let mut q = i + 1
+            let mut consumed = false
+            while q < n {
+                let ci = buf[q]
+                let op = ci.op
+                if op == SH_OP_LABEL or op == SH_OP_JMP or op == SH_OP_JZ or op == SH_OP_JNZ or op == SH_OP_CMP_JZ or op == SH_OP_RET_VOID {
+                    kinds[s] = -1
+                    consumed = true
+                    break
+                }
+                if op == SH_OP_RET {
+                    kinds[s] = -1
+                    consumed = true
+                    break
+                }
+                if op == SH_OP_DUP {
+                    if depth == 0 {
+                        kinds[s] = -1
+                        consumed = true
+                        break
+                    }
+                    depth = depth + 1
+                    q = q + 1
+                    continue
+                }
+                let mut pop = 0
+                let mut push = 0
+                if op == SH_OP_CONST_INT or op == SH_OP_CONST_STR or op == SH_OP_CONST_FLOAT or
+                    op == SH_OP_LOAD_LOCAL or op == SH_OP_LOAD_ADD_CONST or op == SH_OP_STRUCT_ALLOC or
+                    op == SH_OP_ADDR_FN {
+                    pop = 0
+                    push = 1
+                } else if op == SH_OP_DROP or op == SH_OP_STORE_LOCAL {
+                    pop = 1
+                    push = 0
+                } else if op == SH_OP_UNARY or op == SH_OP_FIELD_GET {
+                    pop = 1
+                    push = 1
+                } else if op == SH_OP_BINARY {
+                    pop = 2
+                    push = 1
+                } else if op == SH_OP_FIELD_SET {
+                    pop = 2
+                    push = 0
+                } else if op == SH_OP_ADD_LOCAL_CONST {
+                    pop = 0
+                    push = 0
+                } else if op == SH_OP_CALL_USER or op == SH_OP_CALL_RT or op == SH_OP_CALL_EXTERN {
+                    pop = ci.b
+                    push = 1
+                } else if op == SH_OP_CALL_INDIRECT {
+                    pop = ci.a + 1
+                    push = 1
+                } else {
+                    kinds[s] = -1
+                    consumed = true
+                    break
+                }
+                if depth < pop {
+                    let arg_idx = (pop - 1) - depth
+                    if sk == 1 and op == SH_OP_CALL_RT and ci.a == SH_RT_SLICE_APPEND and arg_idx == 0 and
+                        q + 1 < n and buf[q + 1].op == SH_OP_STORE_LOCAL and buf[q + 1].a == s {
+                        inplace_store[q + 1] = 1
+                    } else if not sh_opt_is_readonly_consumer(sk, ci, arg_idx) {
+                        kinds[s] = -1
+                    }
+                    consumed = true
+                    break
+                }
+                depth = depth - pop + push
+                q = q + 1
+            }
+            if not consumed {
+                kinds[s] = -1
+            }
+        }
+        i = i + 1
+    }
+
+    // Pass 3: every SLICE_APPEND store into a slice candidate must be an in-place self-append
+    i = 0
+    while i < n {
+        let ins = buf[i]
+        if ins.op == SH_OP_STORE_LOCAL and ins.a >= param_count and ins.a < local_count and kinds[ins.a] == 1 {
+            if i > 0 and buf[i - 1].op == SH_OP_CALL_RT and buf[i - 1].a == SH_RT_SLICE_APPEND {
+                if inplace_store[i] != 1 {
+                    kinds[ins.a] = -1
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    // Collect surviving non-escaping slots
+    let mut tracked = make([]int, 0, 8)
+    let mut s = param_count
+    while s < local_count {
+        if kinds[s] > 0 {
+            tracked = append(tracked, s)
+        }
+        s = s + 1
+    }
+    if len(tracked) == 0 { return buf }
+
+    // Pass 4: rewrite with NULL init, reassignment drops (when >1 store or after label), and exit drops
+    let ret_tmp = local_count
+    let mut out = make([]ShInst, 0, n + len(tracked) * 8)
+    let mut ti = 0
+    while ti < len(tracked) {
+        out = append(out, ShInst { op: SH_OP_CONST_INT, a: 0, b: 0 })
+        out = append(out, ShInst { op: SH_OP_STORE_LOCAL, a: tracked[ti], b: 0 })
+        ti = ti + 1
+    }
+    i = 0
+    while i < n {
+        let ins = buf[i]
+        if ins.op == SH_OP_STORE_LOCAL and ins.a >= param_count and ins.a < local_count and kinds[ins.a] > 0 {
+            let slot = ins.a
+            if inplace_store[i] == 0 and (non_inplace_stores[slot] > 1 or store_after_label[slot] == 1) {
+                out = append(out, ShInst { op: SH_OP_STORE_LOCAL, a: ret_tmp, b: 0 })
+                out = append(out, ShInst { op: SH_OP_LOAD_LOCAL, a: slot, b: 0 })
+                out = append(out, ShInst { op: SH_OP_CALL_RT, a: sh_opt_drop_rt_for_kind(kinds[slot]), b: 1 })
+                out = append(out, ShInst { op: SH_OP_DROP, a: 0, b: 0 })
+                out = append(out, ShInst { op: SH_OP_LOAD_LOCAL, a: ret_tmp, b: 0 })
+                out = append(out, ins)
+            } else {
+                out = append(out, ins)
+            }
+        } else if ins.op == SH_OP_RET {
+            out = append(out, ShInst { op: SH_OP_STORE_LOCAL, a: ret_tmp, b: 0 })
+            ti = len(tracked) - 1
+            while ti >= 0 {
+                let slot = tracked[ti]
+                out = append(out, ShInst { op: SH_OP_LOAD_LOCAL, a: slot, b: 0 })
+                out = append(out, ShInst { op: SH_OP_CALL_RT, a: sh_opt_drop_rt_for_kind(kinds[slot]), b: 1 })
+                out = append(out, ShInst { op: SH_OP_DROP, a: 0, b: 0 })
+                ti = ti - 1
+            }
+            out = append(out, ShInst { op: SH_OP_LOAD_LOCAL, a: ret_tmp, b: 0 })
+            out = append(out, ins)
+        } else if ins.op == SH_OP_RET_VOID {
+            ti = len(tracked) - 1
+            while ti >= 0 {
+                let slot = tracked[ti]
+                out = append(out, ShInst { op: SH_OP_LOAD_LOCAL, a: slot, b: 0 })
+                out = append(out, ShInst { op: SH_OP_CALL_RT, a: sh_opt_drop_rt_for_kind(kinds[slot]), b: 1 })
+                out = append(out, ShInst { op: SH_OP_DROP, a: 0, b: 0 })
+                ti = ti - 1
+            }
+            out = append(out, ins)
+        } else {
+            out = append(out, ins)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sh_optimize_program(prog: ShProgram) -> ShProgram {
+    if not prog.ok { return prog }
+    let mut out_fns = sh_clone_fns(prog.fns)
+    let mut out_insts = make([]ShInst, 0, len(prog.insts))
+
+    let mut fi = 0
+    while fi < len(out_fns) {
+        let f = out_fns[fi]
+        let mut cur_locals = f.local_count
+        let fstart = f.inst_start
+        let fcnt = f.inst_count
+        let mut buf = make([]ShInst, 0, fcnt)
+        let mut i = 0
+        let mut dead = false
+
+        while i < fcnt {
+            let ins = prog.insts[fstart + i]
+            if ins.op == SH_OP_LABEL {
+                dead = false
+                buf = append(buf, ins)
+                i = i + 1
+                continue
+            }
+            if dead {
+                i = i + 1
+                continue
+            }
+
+            // 1) Devirtualize calls to synthetic `extern "C"` wrapper functions
+            if ins.op == SH_OP_CALL_USER and ins.a >= 0 and ins.a < len(prog.fns) {
+                let target_f = prog.fns[ins.a]
+                if target_f.body_start <= -4000 and target_f.body_start > -5000 {
+                    let eidx = -4000 - target_f.body_start
+                    buf = append(buf, ShInst { op: SH_OP_CALL_EXTERN, a: eidx, b: ins.b })
+                    i = i + 1
+                    continue
+                }
+            }
+
+            // 2) Fuse `LOAD_LOCAL s; CONST_INT k; BINARY ADD|SUB; STORE_LOCAL s` -> `ADD_LOCAL_CONST s, +/-k`
+            if i + 3 < fcnt and ins.op == SH_OP_LOAD_LOCAL {
+                let i1 = prog.insts[fstart + i + 1]
+                let i2 = prog.insts[fstart + i + 2]
+                let i3 = prog.insts[fstart + i + 3]
+                if i1.op == SH_OP_CONST_INT and i2.op == SH_OP_BINARY and
+                    (i2.a == SH_BIN_ADD or i2.a == SH_BIN_SUB) and
+                    i3.op == SH_OP_STORE_LOCAL and i3.a == ins.a {
+                    let delta = if i2.a == SH_BIN_ADD { i1.a } else { 0 - i1.a }
+                    buf = append(buf, ShInst { op: SH_OP_ADD_LOCAL_CONST, a: ins.a, b: delta })
+                    i = i + 4
+                    continue
+                }
+            }
+
+            // 3) Fuse `LOAD_LOCAL s; CONST_INT k; BINARY ADD|SUB` -> `LOAD_ADD_CONST s, +/-k`
+            if i + 2 < fcnt and ins.op == SH_OP_LOAD_LOCAL {
+                let i1 = prog.insts[fstart + i + 1]
+                let i2 = prog.insts[fstart + i + 2]
+                if i1.op == SH_OP_CONST_INT and i2.op == SH_OP_BINARY and
+                    (i2.a == SH_BIN_ADD or i2.a == SH_BIN_SUB) {
+                    let delta = if i2.a == SH_BIN_ADD { i1.a } else { 0 - i1.a }
+                    buf = append(buf, ShInst { op: SH_OP_LOAD_ADD_CONST, a: ins.a, b: delta })
+                    i = i + 3
+                    continue
+                }
+            }
+
+            // 4) Constant folding: `CONST_INT a; CONST_INT b; BINARY op`
+            if i + 2 < fcnt and ins.op == SH_OP_CONST_INT {
+                let i1 = prog.insts[fstart + i + 1]
+                let i2 = prog.insts[fstart + i + 2]
+                if i1.op == SH_OP_CONST_INT and i2.op == SH_OP_BINARY {
+                    let ev = sh_opt_eval_bin(i2.a, ins.a, i1.a)
+                    if ev[0] == 1 {
+                        buf = append(buf, ShInst { op: SH_OP_CONST_INT, a: ev[1], b: 0 })
+                        i = i + 3
+                        continue
+                    }
+                }
+            }
+
+            // 5) Constant folding: `CONST_INT a; UNARY op`
+            if i + 1 < fcnt and ins.op == SH_OP_CONST_INT {
+                let i1 = prog.insts[fstart + i + 1]
+                if i1.op == SH_OP_UNARY {
+                    if i1.a == SH_UN_NEG {
+                        buf = append(buf, ShInst { op: SH_OP_CONST_INT, a: 0 - ins.a, b: 0 })
+                        i = i + 2
+                        continue
+                    }
+                    if i1.a == SH_UN_NOT {
+                        buf = append(buf, ShInst { op: SH_OP_CONST_INT, a: if ins.a == 0 { 1 } else { 0 }, b: 0 })
+                        i = i + 2
+                        continue
+                    }
+                }
+                if i1.op == SH_OP_DROP {
+                    i = i + 2
+                    continue
+                }
+                if i1.op == SH_OP_JZ {
+                    if ins.a == 0 {
+                        buf = append(buf, ShInst { op: SH_OP_JMP, a: i1.a, b: 0 })
+                        dead = true
+                    }
+                    i = i + 2
+                    continue
+                }
+            }
+
+            // 6) Fuse `BINARY cmp; JZ L` -> `CMP_JZ cmp, L`
+            if i + 1 < fcnt and ins.op == SH_OP_BINARY and sh_opt_is_cmp(ins.a) {
+                let i1 = prog.insts[fstart + i + 1]
+                if i1.op == SH_OP_JZ {
+                    buf = append(buf, ShInst { op: SH_OP_CMP_JZ, a: ins.a, b: i1.a })
+                    i = i + 2
+                    continue
+                }
+            }
+
+            buf = append(buf, ins)
+            if ins.op == SH_OP_RET or ins.op == SH_OP_RET_VOID or ins.op == SH_OP_JMP {
+                dead = true
+            }
+            i = i + 1
+        }
+
+        // Run SROA iteratively (up to 4 non-escaping structs per function)
+        let mut sroa_round = 0
+        while sroa_round < 4 {
+            let cand = sh_opt_sroa_try(buf, f.param_count, cur_locals)
+            if cand[0] < 0 { break }
+            let base_slot = cur_locals
+            cur_locals = cur_locals + cand[3]
+            buf = sh_opt_apply_sroa(buf, cand[0], cand[1], cand[2], base_slot)
+            sroa_round = sroa_round + 1
+        }
+
+        // Run non-escaping 1-capture closure SROA + direct inlining
+        let mut clos_round = 0
+        while clos_round < 4 {
+            let cc = sh_opt_closure_try(buf, f.param_count, cur_locals)
+            if cc[0] < 0 { break }
+            let cfn_idx = cc[3]
+            let ncaps = cc[4]
+            if ncaps == 1 and cfn_idx >= 0 and cfn_idx < len(prog.fns) {
+                let simp = sh_opt_is_simple_1cap_bin(prog.insts, prog.fns[cfn_idx])
+                if simp[0] == 1 {
+                    let cap_dst = cur_locals
+                    cur_locals = cur_locals + 1
+                    buf = sh_opt_apply_inline_1cap(buf, cc[0], cc[1], cc[2], cap_dst, simp[1], simp[2])
+                    clos_round = clos_round + 1
+                    continue
+                }
+            }
+            break
+        }
+
+        // Run general CFG-aware escape-safe heap drop insertion
+        let before_drop_len = len(buf)
+        buf = sh_opt_heap_drops(buf, f.param_count, cur_locals)
+        if len(buf) != before_drop_len {
+            cur_locals = cur_locals + 1
+        }
+
+        let new_start = len(out_insts)
+        let mut k = 0
+        while k < len(buf) {
+            out_insts = append(out_insts, buf[k])
+            k = k + 1
+        }
+        let mut f_upd = out_fns[fi]
+        f_upd.inst_start = new_start
+        f_upd.inst_count = len(buf)
+        f_upd.local_count = cur_locals
+        out_fns[fi] = f_upd
+        fi = fi + 1
+    }
+
+    return ShProgram {
+        structs: prog.structs,
+        fields: prog.fields,
+        consts: prog.consts,
+        fns: out_fns,
+        externs: prog.externs,
+        params: prog.params,
+        insts: out_insts,
+        strings: prog.strings,
+        main_fn: prog.main_fn,
+        ok: true,
+        error: "",
+    }
+}

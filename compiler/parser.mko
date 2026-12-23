@@ -171,7 +171,13 @@ fn parse_structure(source: string, tokens: []Token) -> ParseResult {
         if tokens[i].kind == TK_ENUM { kind = ITEM_ENUM }
         if tokens[i].kind == TK_ACTOR { kind = ITEM_ACTOR }
         if tokens[i].kind == TK_INTERFACE { kind = ITEM_INTERFACE }
-        if tokens[i].kind == TK_EXTERN { kind = ITEM_EXTERN }
+        if tokens[i].kind == TK_EXTERN {
+            kind = ITEM_EXTERN
+            let mut ei = i + 1
+            if ei < len(tokens) and tokens[ei].kind == TK_STRING { ei = ei + 1 }
+            if ei < len(tokens) and (tokens[ei].kind == TK_FN or tokens[ei].kind == TK_FUNC) { ei = ei + 1 }
+            name_index = ei
+        }
         if tokens[i].kind == TK_CONST { kind = ITEM_CONST }
         if tokens[i].kind == TK_ON { kind = ITEM_ON }
 
@@ -198,7 +204,7 @@ fn parse_structure(source: string, tokens: []Token) -> ParseResult {
             return parse_error(items, tokens[i], "expected declaration name")
         }
 
-        if kind == ITEM_CONST {
+        if kind == ITEM_CONST or kind == ITEM_EXTERN {
             let stop = end_of_line(tokens, i)
             items = append_item(items, kind, item_start, stop, tokens[name_index], -1, -1, exported)
             i = stop

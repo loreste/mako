@@ -598,7 +598,7 @@ fn parse_frontend(source: string, tokens: []Token) -> FrontendParse {
                 parameters = append(parameters, parsed.params[parameter_index])
                 parameter_index = parameter_index + 1
             }
-            let body = parse_statement_block(tokens, item.body_start, item.body_end, statements, statement_edges)
+            let body = parse_statement_block(tokens, item.body_start, item.body_end, make([]StmtNode, 0, 16), make([]int, 0, 16))
             if not body.ok {
                 let error_index = if body.error_token >= 0 and body.error_token < len(tokens) { body.error_token } else { item.body_start }
                 let token = tokens[error_index]
@@ -614,9 +614,25 @@ fn parse_frontend(source: string, tokens: []Token) -> FrontendParse {
                     error_line: token.line, error_col: token.col,
                 }
             }
-            statements = clone_stmt_nodes(body.nodes)
-            statement_edges = clone_stmt_edges(body.edges)
-            bodies = append(bodies, FnBody { item: item_index, stmt_start: body.roots_start, stmt_count: body.roots_count })
+            let stmt_base = len(statements)
+            let edge_base = len(statement_edges)
+            let mut sn = 0
+            while sn < len(body.nodes) {
+                let node = body.nodes[sn]
+                statements = append(statements, StmtNode {
+                    kind: node.kind, token_start: node.token_start, token_end: node.token_end,
+                    child_start: node.child_start + edge_base, child_count: node.child_count,
+                    expr_root: node.expr_root,
+                    scope_start: node.scope_start, scope_end: node.scope_end,
+                })
+                sn = sn + 1
+            }
+            let mut se = 0
+            while se < len(body.edges) {
+                statement_edges = append(statement_edges, body.edges[se] + stmt_base)
+                se = se + 1
+            }
+            bodies = append(bodies, FnBody { item: item_index, stmt_start: body.roots_start + edge_base, stmt_count: body.roots_count })
         }
         item_index = item_index + 1
     }

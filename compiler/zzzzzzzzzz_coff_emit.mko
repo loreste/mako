@@ -1,0 +1,226 @@
+// Windows x86_64 PE/COFF relocatable object writer for `makoc build`.
+//
+// Emits a standard Microsoft x64 ABI (rcx/rdx/r8/r9 + 32-byte shadow space)
+// COFF object (`IMAGE_FILE_MACHINE_AMD64 = 0x8664`) with `.text`, `.rdata`,
+// `IMAGE_REL_AMD64_REL32` (type 4) relocations, `IMAGE_SYMBOL` table, and
+// COFF string table, byte-for-byte in Mako.
+
+const COFF_MACHINE_AMD64 = 0x8664
+const COFF_REL_AMD64_REL32 = 4
+const COFF_SYM_CLASS_EXTERNAL = 2
+const COFF_SYM_CLASS_STATIC = 3
+
+fn coff_emit_short_name(sb: StrBuilder, name: string) -> int {
+    let n = str_len(name)
+    let lim = if n < 8 { n } else { 8 }
+    let mut i = 0
+    while i < lim {
+        builder_write_byte(sb, byte(str_byte_at(name, i)))
+        i = i + 1
+    }
+    while i < 8 {
+        builder_write_byte(sb, byte(0))
+        i = i + 1
+    }
+    return 0
+}
+
+fn coff_emit_symbol(sb: StrBuilder, name: string, strtab_off: int, val: int, sect: int, sym_type: int, storage_class: int) -> int {
+    if str_len(name) <= 8 {
+        coff_emit_short_name(sb, name)
+    } else {
+        codegen_emit_u32(sb, 0)
+        codegen_emit_u32(sb, strtab_off)
+    }
+    codegen_emit_u32(sb, val)
+    sh_emit_le_signed(sb, sect, 2)
+    codegen_emit_u16(sb, sym_type)
+    builder_write_byte(sb, byte(storage_class))
+    builder_write_byte(sb, byte(0))
+    return 0
+}
+
+fn sh_build_coff_x64(prog: ShProgram) -> CodegenResult {
+    let n_str = len(prog.strings)
+    let n_fn = len(prog.fns)
+    let n_rt = SH_RT_COUNT
+    let n_ext = len(prog.externs)
+
+    let str_sym_base = 0
+    let fn_sym_base = n_str
+    let rt_sym_base = n_str + n_fn
+    let ext_sym_base = n_str + n_fn + n_rt
+    let total_syms = n_str + n_fn + n_rt + n_ext
+
+    let built = sh_emit_x64_code(prog, str_sym_base, fn_sym_base, rt_sym_base, ext_sym_base, true)
+    if not built.ok {
+        return CodegenResult { ok: false, error: built.error, object_bytes: "" }
+    }
+
+    let text_len = len(built.code)
+    let rodata_len = str_len(built.rodata)
+    let nreloc = len(built.relocs)
+    let reloc_overflow = nreloc >= 65535
+    let reloc_entry_count = if reloc_overflow { nreloc + 1 } else { nreloc }
+
+    // Build COFF string table (starts with 4-byte length prefix; offsets start at 4)
+    let strtab_body = str_builder()
+    let mut str_names: []string = []
+    let mut str_strx = make([]int, n_str, n_str)
+    let mut i = 0
+    while i < n_str {
+        let nm = ".Lstr_" + format_int(i)
+        str_names = append(str_names, nm)
+        if str_len(nm) > 8 {
+            str_strx[i] = 4 + builder_len(strtab_body)
+            builder_write(strtab_body, nm)
+            builder_write_byte(strtab_body, byte(0))
+        }
+        i = i + 1
+    }
+    let mut fn_names: []string = []
+    let mut fn_strx = make([]int, n_fn, n_fn)
+    i = 0
+    while i < n_fn {
+        let nm = if i == prog.main_fn { "mako_main" } else { "mako_fn_" + prog.fns[i].name }
+        fn_names = append(fn_names, nm)
+        if str_len(nm) > 8 {
+            fn_strx[i] = 4 + builder_len(strtab_body)
+            builder_write(strtab_body, nm)
+            builder_write_byte(strtab_body, byte(0))
+        }
+        i = i + 1
+    }
+    let mut rt_names: []string = []
+    let mut rt_strx = make([]int, n_rt, n_rt)
+    i = 0
+    while i < n_rt {
+        let nm = sh_rt_name(i)
+        rt_names = append(rt_names, nm)
+        if str_len(nm) > 8 {
+            rt_strx[i] = 4 + builder_len(strtab_body)
+            builder_write(strtab_body, nm)
+            builder_write_byte(strtab_body, byte(0))
+        }
+        i = i + 1
+    }
+    let mut ext_names: []string = []
+    let mut ext_strx = make([]int, n_ext, n_ext)
+    i = 0
+    while i < n_ext {
+        let nm = prog.externs[i].name
+        ext_names = append(ext_names, nm)
+        if str_len(nm) > 8 {
+            ext_strx[i] = 4 + builder_len(strtab_body)
+            builder_write(strtab_body, nm)
+            builder_write_byte(strtab_body, byte(0))
+        }
+        i = i + 1
+    }
+    let strtab_body_bytes = builder_string(strtab_body)
+    let strtab_total = 4 + str_len(strtab_body_bytes)
+
+    // File layout:
+    //   COFF header (20) + 2 section headers (80) = 100 -> pad to 112 (16-byte aligned)
+    //   .text at 112
+    //   .rdata (8-byte aligned)
+    //   .text relocations (10 bytes each)
+    //   symbol table (18 bytes each)
+    //   string table
+    let text_off = 112
+    let mut rodata_off = text_off + text_len
+    if rodata_off % 8 != 0 { rodata_off = rodata_off + (8 - (rodata_off % 8)) }
+    let mut reloc_off = rodata_off + rodata_len
+    if reloc_off % 4 != 0 { reloc_off = reloc_off + (4 - (reloc_off % 4)) }
+    let symtab_off = reloc_off + reloc_entry_count * 10
+
+    let obj = str_builder()
+
+    // IMAGE_FILE_HEADER (20 bytes)
+    codegen_emit_u16(obj, COFF_MACHINE_AMD64)
+    codegen_emit_u16(obj, 2)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, symtab_off)
+    codegen_emit_u32(obj, total_syms)
+    codegen_emit_u16(obj, 0)
+    codegen_emit_u16(obj, 0)
+
+    // Section 1: .text (40 bytes)
+    coff_emit_short_name(obj, ".text")
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, text_len)
+    codegen_emit_u32(obj, text_off)
+    codegen_emit_u32(obj, if reloc_entry_count > 0 { reloc_off } else { 0 })
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u16(obj, if reloc_overflow { 0xFFFF } else { nreloc })
+    codegen_emit_u16(obj, 0)
+    let text_chars = if reloc_overflow { 0x61500020 } else { 0x60500020 }
+    codegen_emit_u32(obj, text_chars)
+
+    // Section 2: .rdata (40 bytes)
+    coff_emit_short_name(obj, ".rdata")
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, rodata_len)
+    codegen_emit_u32(obj, rodata_off)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u16(obj, 0)
+    codegen_emit_u16(obj, 0)
+    codegen_emit_u32(obj, 0x40400040)
+
+    while builder_len(obj) < text_off { builder_write_byte(obj, byte(0)) }
+
+    // .text bytes
+    i = 0
+    while i < text_len { builder_write_byte(obj, byte(built.code[i])); i = i + 1 }
+    while builder_len(obj) < rodata_off { builder_write_byte(obj, byte(0)) }
+
+    // .rdata bytes
+    builder_write(obj, built.rodata)
+    while builder_len(obj) < reloc_off { builder_write_byte(obj, byte(0)) }
+
+    // .text relocations (10 bytes each)
+    if reloc_overflow {
+        codegen_emit_u32(obj, reloc_entry_count)
+        codegen_emit_u32(obj, 0)
+        codegen_emit_u16(obj, 0)
+    }
+    i = 0
+    while i < nreloc {
+        let r = built.relocs[i]
+        codegen_emit_u32(obj, r.byte_off)
+        codegen_emit_u32(obj, r.sym_idx)
+        codegen_emit_u16(obj, COFF_REL_AMD64_REL32)
+        i = i + 1
+    }
+
+    // Symbol table (18 bytes each)
+    i = 0
+    while i < n_str {
+        coff_emit_symbol(obj, str_names[i], str_strx[i], built.str_offsets[i], 2, 0, COFF_SYM_CLASS_STATIC)
+        i = i + 1
+    }
+    i = 0
+    while i < n_fn {
+        coff_emit_symbol(obj, fn_names[i], fn_strx[i], built.fn_starts[i], 1, 0x20, COFF_SYM_CLASS_EXTERNAL)
+        i = i + 1
+    }
+    i = 0
+    while i < n_rt {
+        coff_emit_symbol(obj, rt_names[i], rt_strx[i], 0, 0, 0x20, COFF_SYM_CLASS_EXTERNAL)
+        i = i + 1
+    }
+    i = 0
+    while i < n_ext {
+        coff_emit_symbol(obj, ext_names[i], ext_strx[i], 0, 0, 0x20, COFF_SYM_CLASS_EXTERNAL)
+        i = i + 1
+    }
+
+    // String table
+    codegen_emit_u32(obj, strtab_total)
+    builder_write(obj, strtab_body_bytes)
+
+    return CodegenResult { ok: true, error: "", object_bytes: builder_string(obj) }
+}

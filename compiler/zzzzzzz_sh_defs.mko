@@ -1,0 +1,1688 @@
+// Self-hosted compiler IR definitions, type system, and full Mako expression
+// parser for `makoc build`.
+//
+// Supports structs (with generics and ..base updates), enums (including
+// Option/Result and ?), interfaces, methods (on Type), maps, slices, tuples,
+// closures (fn(...) { ... }), f-strings, inline if-expressions, and concurrency.
+
+// ---- Type encoding ---------------------------------------------------------
+// 0..49         primitives
+// 50..99        tuples (arity = ty - 50)
+// 100..499      structs (struct_idx = ty - 100)
+// 500..799      enums (enum_idx = ty - 500)
+// 800..999      interfaces (iface_idx = ty - 800)
+// 1000..1999    map[string]V (val_ty = ty - 1000)
+// 2000..2999    map[int]V (val_ty = ty - 2000)
+// 10000+        []T slices (elem_ty = ty - 10000)
+const SH_TY_VOID = 0
+const SH_TY_INT = 1
+const SH_TY_BOOL = 2
+const SH_TY_FLOAT = 3
+const SH_TY_STRING = 4
+const SH_TY_BUILDER = 5
+const SH_TY_CHAN = 6
+const SH_TY_CREW = 7
+const SH_TY_ACTOR = 8
+const SH_TY_FN = 9
+const SH_TY_ANY = 10
+const SH_TY_JOB = 11
+const SH_TY_ARENA = 12
+
+const SH_TY_TUPLE_BASE = 50
+const SH_TY_STRUCT_BASE = 100
+const SH_TY_ENUM_BASE = 500
+const SH_TY_IFACE_BASE = 800
+const SH_TY_MAP_STR_BASE = 1000
+const SH_TY_MAP_INT_BASE = 2000
+const SH_TY_CHAN_BASE = 3000
+const SH_TY_SLICE_BASE = 10000
+
+// ---- Flat 23-opcode IR -----------------------------------------------------
+const SH_OP_CONST_INT = 1
+const SH_OP_CONST_STR = 2
+const SH_OP_CONST_FLOAT = 3
+const SH_OP_LOAD_LOCAL = 4
+const SH_OP_STORE_LOCAL = 5
+const SH_OP_DROP = 6
+const SH_OP_DUP = 7
+const SH_OP_UNARY = 8
+const SH_OP_BINARY = 9
+const SH_OP_LABEL = 10
+const SH_OP_JMP = 11
+const SH_OP_JZ = 12
+const SH_OP_JNZ = 13
+const SH_OP_STRUCT_ALLOC = 14
+const SH_OP_STRUCT_CLONE = 15
+const SH_OP_FIELD_GET = 16
+const SH_OP_FIELD_SET = 17
+const SH_OP_CALL_USER = 18
+const SH_OP_CALL_RT = 19
+const SH_OP_RET = 20
+const SH_OP_RET_VOID = 21
+const SH_OP_ADDR_FN = 22
+const SH_OP_CALL_INDIRECT = 23
+const SH_OP_CALL_EXTERN = 24
+const SH_OP_ADD_LOCAL_CONST = 25
+const SH_OP_LOAD_ADD_CONST = 26
+const SH_OP_CMP_JZ = 27
+
+// ---- Unary ops -------------------------------------------------------------
+const SH_UN_NEG = 1
+const SH_UN_NOT = 2
+const SH_UN_BITNOT = 3
+
+// ---- Binary ops ------------------------------------------------------------
+const SH_BIN_ADD = 1
+const SH_BIN_SUB = 2
+const SH_BIN_MUL = 3
+const SH_BIN_DIV = 4
+const SH_BIN_MOD = 5
+const SH_BIN_BITOR = 6
+const SH_BIN_BITAND = 7
+const SH_BIN_BITXOR = 8
+const SH_BIN_BITANDNOT = 9
+const SH_BIN_SHL = 10
+const SH_BIN_SHR = 11
+const SH_BIN_EQ = 12
+const SH_BIN_NE = 13
+const SH_BIN_LT = 14
+const SH_BIN_LE = 15
+const SH_BIN_GT = 16
+const SH_BIN_GE = 17
+
+// ---- Runtime ABI helper IDs (must match runtime/selfhost_rt.c) -------------
+const SH_RT_STR_LIT = 0
+const SH_RT_STR_LEN = 1
+const SH_RT_STR_BYTE_AT = 2
+const SH_RT_STR_SLICE = 3
+const SH_RT_STR_CONCAT = 4
+const SH_RT_STR_EQ = 5
+const SH_RT_STR_NE = 6
+const SH_RT_FORMAT_INT = 7
+const SH_RT_PARSE_FLOAT = 8
+const SH_RT_FLOAT_ADD = 9
+const SH_RT_FLOAT_SUB = 10
+const SH_RT_FLOAT_MUL = 11
+const SH_RT_FLOAT_DIV = 12
+const SH_RT_FLOAT_NEG = 13
+const SH_RT_FLOAT_EQ = 14
+const SH_RT_FLOAT_NE = 15
+const SH_RT_FLOAT_LT = 16
+const SH_RT_FLOAT_LE = 17
+const SH_RT_FLOAT_GT = 18
+const SH_RT_FLOAT_GE = 19
+const SH_RT_PRINT = 20
+const SH_RT_PRINT_INT = 21
+const SH_RT_PRINT_BOOL = 22
+const SH_RT_SB_NEW = 23
+const SH_RT_SB_LEN = 24
+const SH_RT_SB_WRITE = 25
+const SH_RT_SB_WRITE_BYTE = 26
+const SH_RT_SB_STRING = 27
+const SH_RT_SLICE_MAKE = 28
+const SH_RT_SLICE_LEN = 29
+const SH_RT_SLICE_CAP = 30
+const SH_RT_SLICE_GET = 31
+const SH_RT_SLICE_SET = 32
+const SH_RT_SLICE_APPEND = 33
+const SH_RT_SLICE_SLICE = 34
+const SH_RT_STRUCT_ALLOC = 35
+const SH_RT_STRUCT_CLONE = 36
+const SH_RT_ARGC = 37
+const SH_RT_ARG_GET = 38
+const SH_RT_EXIT = 39
+const SH_RT_READ_FILE = 40
+const SH_RT_WRITE_FILE = 41
+const SH_RT_TEMP_FILE = 42
+const SH_RT_REMOVE_FILE = 43
+const SH_RT_EXEC_RUN = 44
+const SH_RT_ENV_GET = 45
+const SH_RT_READ_DIR = 46
+const SH_RT_IS_DIR = 47
+const SH_RT_FILE_EXISTS = 48
+const SH_RT_HOST_OS = 49
+const SH_RT_HOST_ARCH = 50
+const SH_RT_FORMAT_BOOL = 51
+const SH_RT_FORMAT_FLOAT = 52
+const SH_RT_PRINT_FLOAT = 53
+const SH_RT_PANIC = 54
+const SH_RT_MAP_MAKE = 55
+const SH_RT_MAP_LEN = 56
+const SH_RT_MAP_HAS = 57
+const SH_RT_MAP_GET = 58
+const SH_RT_MAP_SET = 59
+const SH_RT_MAP_DELETE = 60
+const SH_RT_MAP_KEYS = 61
+const SH_RT_MAP_VALUES = 62
+const SH_RT_CLOSURE_ALLOC = 63
+const SH_RT_CREW_NEW = 64
+const SH_RT_CREW_KICK = 65
+const SH_RT_CREW_JOIN = 66
+const SH_RT_FAN = 67
+const SH_RT_CHAN_NEW = 68
+const SH_RT_CHAN_SEND = 69
+const SH_RT_CHAN_RECV = 70
+const SH_RT_CHAN_CLOSE = 71
+const SH_RT_CHAN_LEN = 72
+const SH_RT_CHAN_CAP = 73
+const SH_RT_SELECT_WAIT = 74
+const SH_RT_ACTOR_SPAWN = 75
+const SH_RT_ACTOR_SEND = 76
+const SH_RT_ACTOR_STOP = 77
+const SH_RT_CREW_KICK_HANDLE = 78
+const SH_RT_TASK_JOIN = 79
+const SH_RT_FAN_MAP = 80
+const SH_RT_SLEEP_MS = 81
+const SH_RT_CHAN_SELECT_N = 82
+const SH_RT_CHAN_SELECT2 = 83
+const SH_RT_CHAN_SELECT3 = 84
+const SH_RT_CHAN_SELECT_VALUE = 85
+const SH_RT_NOW_NS = 86
+const SH_RT_BLACK_BOX = 87
+const SH_RT_ASSERT = 88
+const SH_RT_ASSERT_EQ = 89
+const SH_RT_ASSERT_NE = 90
+const SH_RT_ASSERT_EQ_STR = 91
+const SH_RT_STR_INDEX = 92
+const SH_RT_STR_LAST_INDEX = 93
+const SH_RT_STR_CONTAINS = 94
+const SH_RT_STR_HAS_PREFIX = 95
+const SH_RT_STR_HAS_SUFFIX = 96
+const SH_RT_STR_COUNT = 97
+const SH_RT_STR_TO_LOWER = 98
+const SH_RT_STR_TO_UPPER = 99
+const SH_RT_STR_REPEAT = 100
+const SH_RT_STR_REPLACE = 101
+const SH_RT_PARSE_INT = 102
+const SH_RT_ARENA_NEW = 103
+const SH_RT_ARENA_TEXT = 104
+const SH_RT_ARENA_DESTROY = 105
+const SH_RT_DROP_SLICE = 106
+const SH_RT_DROP_MAP = 107
+const SH_RT_STR_COMPARE = 108
+const SH_RT_STR_TRIM = 109
+const SH_RT_STR_TRIM_LEFT = 110
+const SH_RT_STR_TRIM_RIGHT = 111
+const SH_RT_STR_TRIM_SPACE = 112
+const SH_RT_STR_SPLIT = 113
+const SH_RT_STR_JOIN = 114
+const SH_RT_STR_FIELDS = 115
+const SH_RT_STR_CUT = 116
+const SH_RT_UTF8_DECODE_RUNE = 117
+const SH_RT_UTF8_DECODE_SIZE = 118
+const SH_RT_UTF8_ENCODE_RUNE = 119
+const SH_RT_UNICODE_TO_UPPER = 120
+const SH_RT_SHARE_INT = 121
+const SH_RT_SHARE_GET = 122
+const SH_RT_SHARE_SET = 123
+const SH_RT_SHARE_ADD = 124
+const SH_RT_BYTES_FROM_STR = 125
+const SH_RT_SORT_INTS = 126
+const SH_RT_RUNE_COUNT = 127
+const SH_RT_ARGS = 128
+const SH_RT_ENV_SET = 129
+const SH_RT_BASE64_ENCODE = 130
+const SH_RT_BASE64_DECODE = 131
+const SH_RT_ARENA_INTS = 132
+const SH_RT_SHARE_CLONE = 133
+const SH_RT_SHARE_DROP = 134
+const SH_RT_ARENA_STAMP = 135
+const SH_RT_DROP_SB = 136
+const SH_RT_DROP_STR = 137
+const SH_RT_CREW_CANCEL = 138
+const SH_RT_CREW_CANCELLED = 139
+const SH_RT_CHAN_SELECT4 = 140
+const SH_RT_STR_FROM_BYTES = 141
+const SH_RT_SLICE_COPY = 142
+const SH_RT_SORT_STRINGS = 143
+const SH_RT_INT_TO_FLOAT = 144
+const SH_RT_FLOAT_TO_INT = 145
+const SH_RT_PRINT_RAW = 146
+const SH_RT_EPRINT_LINE = 147
+const SH_RT_DBG_STR = 148
+const SH_RT_FMT_SPRINTF1 = 149
+const SH_RT_FMT_SPRINTF2 = 150
+const SH_RT_MKDIR = 151
+const SH_RT_PATH_JOIN = 152
+const SH_RT_NOW_MS = 153
+const SH_RT_LOG_INFO = 154
+const SH_RT_LOG_WARN = 155
+const SH_RT_LOG_ERROR = 156
+const SH_RT_METRIC_INC = 157
+const SH_RT_METRIC_ADD = 158
+const SH_RT_METRIC_GET = 159
+const SH_RT_GAUGE_SET = 160
+const SH_RT_GAUGE_ADD = 161
+const SH_RT_GAUGE_GET = 162
+const SH_RT_HIST_OBSERVE = 163
+const SH_RT_HIST_COUNT = 164
+const SH_RT_HIST_SUM = 165
+const SH_RT_HIST_AVG = 166
+const SH_RT_METRICS_EXPORT = 167
+const SH_RT_SHA256 = 168
+const SH_RT_HMAC_SHA256 = 169
+const SH_RT_BIN_ENCODE_INT = 170
+const SH_RT_JSON_OBJECT = 171
+const SH_RT_JSON_HAS = 172
+const SH_RT_JSON_GET_STR = 173
+const SH_RT_JSON_GET_INT = 174
+const SH_RT_JSON_ARR_INTS3 = 175
+const SH_RT_JSON_ARR_STRS2 = 176
+const SH_RT_JSON_ARR_LEN = 177
+const SH_RT_JSON_ARR_GET_INT = 178
+const SH_RT_JSON_ARR_GET_STR = 179
+const SH_RT_JSON_ARR_PUSH_INT = 180
+const SH_RT_PB_ENC_VARINT = 181
+const SH_RT_PB_DEC_VARINT = 182
+const SH_RT_PB_VARINT_LEN = 183
+const SH_RT_PB_ENC_KEY = 184
+const SH_RT_PB_KEY_FIELD = 185
+const SH_RT_PB_KEY_WIRE = 186
+const SH_RT_PB_ENC_SIMPLE = 187
+const SH_RT_PB_SIMPLE_NAME = 188
+const SH_RT_PB_SIMPLE_ID = 189
+const SH_RT_UUID_V4 = 190
+const SH_RT_UUID_NIL = 191
+const SH_RT_UUID_PARSE = 192
+const SH_RT_UUID_PARSE_OK = 193
+const SH_RT_UUID_IS_NIL = 194
+const SH_RT_UUID_CHECK = 195
+const SH_RT_WRAP_ERR_RES = 196
+const SH_RT_ERROR_IS = 197
+const SH_RT_ERROR_STRING = 198
+const SH_RT_REGEX_MATCH = 199
+const SH_RT_REGEX_FIND = 200
+const SH_RT_REGEX_CAPTURE = 201
+const SH_RT_DBG_INT = 202
+const SH_RT_COUNT = 203
+
+// ---- Expression AST node kinds ---------------------------------------------
+const SHE_INT = 1
+const SHE_FLOAT = 2
+const SHE_BOOL = 3
+const SHE_STR = 4
+const SHE_IDENT = 5
+const SHE_UNARY = 6
+const SHE_BINARY = 7
+const SHE_CALL = 8
+const SHE_INDEX = 9
+const SHE_SLICE = 10
+const SHE_FIELD = 11
+const SHE_ARRAY = 12
+const SHE_STRUCT = 13
+const SHE_MAKE = 14
+const SHE_IF = 15
+const SHE_FSTR = 16
+const SHE_TUPLE = 17
+const SHE_TUPLE_IDX = 18
+const SHE_TRY = 19
+const SHE_CLOSURE = 20
+const SHE_FAN = 21
+const SHE_PIPE_LAMBDA = 22
+const SHE_KICK_CALL = 23
+const SHE_MATCH = 24
+const SHE_BYTES_CAST = 25
+
+// ---- Block stack kinds for iterative statement lowering --------------------
+const SH_BLK_IF = 1
+const SH_BLK_ELSE = 2
+const SH_BLK_WHILE = 3
+const SH_BLK_FOR_RANGE = 4
+const SH_BLK_FOR_SLICE = 5
+const SH_BLK_CREW = 6
+const SH_BLK_MATCH = 7
+const SH_BLK_MATCH_ARM = 8
+const SH_BLK_ARENA = 9
+const SH_BLK_FOR_STR = 10
+const SH_BLK_PLAIN = 11
+
+struct ShStructDef {
+    name: string
+    field_start: int
+    field_count: int
+}
+
+struct ShFieldDef {
+    name: string
+    ty: int
+}
+
+struct ShEnumDef {
+    name: string
+    var_start: int
+    var_count: int
+}
+
+struct ShVariantDef {
+    enum_idx: int
+    name: string
+    tag: int
+    field_count: int
+    f0_ty: int
+    f1_ty: int
+    f2_ty: int
+}
+
+struct ShIfaceDef {
+    name: string
+    meth_start: int
+    meth_count: int
+}
+
+struct ShIfaceMeth {
+    name: string
+    ret_ty: int
+}
+
+struct ShConstDef {
+    name: string
+    ty: int
+    int_val: int
+    str_val: string
+}
+
+struct ShCapSpec {
+    name: string
+    ty: int
+}
+
+struct ShFnDef {
+    name: string
+    param_start: int
+    param_count: int
+    ret_ty: int
+    body_start: int
+    body_end: int
+    inst_start: int
+    inst_count: int
+    local_count: int
+    label_count: int
+    is_method: bool
+    is_closure: bool
+    cap_start: int
+    cap_count: int
+}
+
+struct ShParamDef {
+    name: string
+    ty: int
+    is_mut: bool
+}
+
+struct ShLocalVar {
+    name: string
+    slot: int
+    ty: int
+    depth: int
+    is_hold: bool
+    moved: bool
+}
+
+struct ShInst {
+    op: int
+    a: int
+    b: int
+}
+
+struct ShExpr {
+    kind: int
+    tok: int
+    a: int
+    b: int
+    c: int
+}
+
+struct ShExprParse {
+    nodes: []ShExpr
+    args: []int
+    field_toks: []int
+    root: int
+    next: int
+    ok: bool
+    error: string
+}
+
+struct ShLowerExprRes {
+    insts: []ShInst
+    strings: []string
+    next_label: int
+    ty: int
+    new_fns: []ShFnDef
+    new_params: []ShParamDef
+    new_caps: []ShCapSpec
+    moved_locals: []int
+    ok: bool
+    error: string
+}
+
+struct ShExternFn {
+    name: string
+    param_count: int
+    ret_ty: int
+}
+
+struct ShProgram {
+    structs: []ShStructDef
+    fields: []ShFieldDef
+    consts: []ShConstDef
+    fns: []ShFnDef
+    externs: []ShExternFn
+    params: []ShParamDef
+    insts: []ShInst
+    strings: []string
+    main_fn: int
+    ok: bool
+    error: string
+}
+
+fn sh_rt_name(rt_id: int) -> string {
+    if rt_id == SH_RT_STR_LIT { return "mako_sh_str_lit" }
+    if rt_id == SH_RT_STR_LEN { return "mako_sh_str_len" }
+    if rt_id == SH_RT_STR_BYTE_AT { return "mako_sh_str_byte_at" }
+    if rt_id == SH_RT_STR_SLICE { return "mako_sh_str_slice" }
+    if rt_id == SH_RT_STR_CONCAT { return "mako_sh_str_concat" }
+    if rt_id == SH_RT_STR_EQ { return "mako_sh_str_eq" }
+    if rt_id == SH_RT_STR_NE { return "mako_sh_str_ne" }
+    if rt_id == SH_RT_FORMAT_INT { return "mako_sh_format_int" }
+    if rt_id == SH_RT_PARSE_FLOAT { return "mako_sh_parse_float" }
+    if rt_id == SH_RT_FLOAT_ADD { return "mako_sh_float_add" }
+    if rt_id == SH_RT_FLOAT_SUB { return "mako_sh_float_sub" }
+    if rt_id == SH_RT_FLOAT_MUL { return "mako_sh_float_mul" }
+    if rt_id == SH_RT_FLOAT_DIV { return "mako_sh_float_div" }
+    if rt_id == SH_RT_FLOAT_NEG { return "mako_sh_float_neg" }
+    if rt_id == SH_RT_FLOAT_EQ { return "mako_sh_float_eq" }
+    if rt_id == SH_RT_FLOAT_NE { return "mako_sh_float_ne" }
+    if rt_id == SH_RT_FLOAT_LT { return "mako_sh_float_lt" }
+    if rt_id == SH_RT_FLOAT_LE { return "mako_sh_float_le" }
+    if rt_id == SH_RT_FLOAT_GT { return "mako_sh_float_gt" }
+    if rt_id == SH_RT_FLOAT_GE { return "mako_sh_float_ge" }
+    if rt_id == SH_RT_PRINT { return "mako_sh_print" }
+    if rt_id == SH_RT_PRINT_INT { return "mako_sh_print_int" }
+    if rt_id == SH_RT_PRINT_BOOL { return "mako_sh_print_bool" }
+    if rt_id == SH_RT_SB_NEW { return "mako_sh_sb_new" }
+    if rt_id == SH_RT_SB_LEN { return "mako_sh_sb_len" }
+    if rt_id == SH_RT_SB_WRITE { return "mako_sh_sb_write" }
+    if rt_id == SH_RT_SB_WRITE_BYTE { return "mako_sh_sb_write_byte" }
+    if rt_id == SH_RT_SB_STRING { return "mako_sh_sb_string" }
+    if rt_id == SH_RT_SLICE_MAKE { return "mako_sh_slice_make" }
+    if rt_id == SH_RT_SLICE_LEN { return "mako_sh_slice_len" }
+    if rt_id == SH_RT_SLICE_CAP { return "mako_sh_slice_cap" }
+    if rt_id == SH_RT_SLICE_GET { return "mako_sh_slice_get" }
+    if rt_id == SH_RT_SLICE_SET { return "mako_sh_slice_set" }
+    if rt_id == SH_RT_SLICE_APPEND { return "mako_sh_slice_append" }
+    if rt_id == SH_RT_SLICE_SLICE { return "mako_sh_slice_slice" }
+    if rt_id == SH_RT_STRUCT_ALLOC { return "mako_sh_struct_alloc" }
+    if rt_id == SH_RT_STRUCT_CLONE { return "mako_sh_struct_clone" }
+    if rt_id == SH_RT_ARGC { return "mako_sh_argc" }
+    if rt_id == SH_RT_ARG_GET { return "mako_sh_arg_get" }
+    if rt_id == SH_RT_EXIT { return "mako_sh_exit" }
+    if rt_id == SH_RT_READ_FILE { return "mako_sh_read_file" }
+    if rt_id == SH_RT_WRITE_FILE { return "mako_sh_write_file" }
+    if rt_id == SH_RT_TEMP_FILE { return "mako_sh_temp_file" }
+    if rt_id == SH_RT_REMOVE_FILE { return "mako_sh_remove_file" }
+    if rt_id == SH_RT_EXEC_RUN { return "mako_sh_exec_run" }
+    if rt_id == SH_RT_ENV_GET { return "mako_sh_env_get" }
+    if rt_id == SH_RT_READ_DIR { return "mako_sh_read_dir" }
+    if rt_id == SH_RT_IS_DIR { return "mako_sh_is_dir" }
+    if rt_id == SH_RT_FILE_EXISTS { return "mako_sh_file_exists" }
+    if rt_id == SH_RT_HOST_OS { return "mako_sh_host_os" }
+    if rt_id == SH_RT_HOST_ARCH { return "mako_sh_host_arch" }
+    if rt_id == SH_RT_FORMAT_BOOL { return "mako_sh_format_bool" }
+    if rt_id == SH_RT_FORMAT_FLOAT { return "mako_sh_format_float" }
+    if rt_id == SH_RT_PRINT_FLOAT { return "mako_sh_print_float" }
+    if rt_id == SH_RT_PANIC { return "mako_sh_panic" }
+    if rt_id == SH_RT_MAP_MAKE { return "mako_sh_map_make" }
+    if rt_id == SH_RT_MAP_LEN { return "mako_sh_map_len" }
+    if rt_id == SH_RT_MAP_HAS { return "mako_sh_map_has" }
+    if rt_id == SH_RT_MAP_GET { return "mako_sh_map_get" }
+    if rt_id == SH_RT_MAP_SET { return "mako_sh_map_set" }
+    if rt_id == SH_RT_MAP_DELETE { return "mako_sh_map_delete" }
+    if rt_id == SH_RT_MAP_KEYS { return "mako_sh_map_keys" }
+    if rt_id == SH_RT_MAP_VALUES { return "mako_sh_map_values" }
+    if rt_id == SH_RT_CLOSURE_ALLOC { return "mako_sh_closure_alloc" }
+    if rt_id == SH_RT_CREW_NEW { return "mako_sh_crew_new" }
+    if rt_id == SH_RT_CREW_KICK { return "mako_sh_crew_kick" }
+    if rt_id == SH_RT_CREW_JOIN { return "mako_sh_crew_join" }
+    if rt_id == SH_RT_FAN { return "mako_sh_fan" }
+    if rt_id == SH_RT_CHAN_NEW { return "mako_sh_chan_new" }
+    if rt_id == SH_RT_CHAN_SEND { return "mako_sh_chan_send" }
+    if rt_id == SH_RT_CHAN_RECV { return "mako_sh_chan_recv" }
+    if rt_id == SH_RT_CHAN_CLOSE { return "mako_sh_chan_close" }
+    if rt_id == SH_RT_CHAN_LEN { return "mako_sh_chan_len" }
+    if rt_id == SH_RT_CHAN_CAP { return "mako_sh_chan_cap" }
+    if rt_id == SH_RT_SELECT_WAIT { return "mako_sh_select_wait" }
+    if rt_id == SH_RT_ACTOR_SPAWN { return "mako_sh_actor_spawn" }
+    if rt_id == SH_RT_ACTOR_SEND { return "mako_sh_actor_send" }
+    if rt_id == SH_RT_ACTOR_STOP { return "mako_sh_actor_stop" }
+    if rt_id == SH_RT_CREW_KICK_HANDLE { return "mako_sh_crew_kick_handle" }
+    if rt_id == SH_RT_TASK_JOIN { return "mako_sh_task_join" }
+    if rt_id == SH_RT_FAN_MAP { return "mako_sh_fan_map" }
+    if rt_id == SH_RT_SLEEP_MS { return "mako_sh_sleep_ms" }
+    if rt_id == SH_RT_CHAN_SELECT_N { return "mako_sh_chan_select_n" }
+    if rt_id == SH_RT_CHAN_SELECT2 { return "mako_sh_chan_select2" }
+    if rt_id == SH_RT_CHAN_SELECT3 { return "mako_sh_chan_select3" }
+    if rt_id == SH_RT_CHAN_SELECT_VALUE { return "mako_sh_chan_select_value" }
+    if rt_id == SH_RT_NOW_NS { return "mako_sh_now_ns" }
+    if rt_id == SH_RT_BLACK_BOX { return "mako_sh_black_box" }
+    if rt_id == SH_RT_ASSERT { return "mako_sh_assert" }
+    if rt_id == SH_RT_ASSERT_EQ { return "mako_sh_assert_eq" }
+    if rt_id == SH_RT_ASSERT_NE { return "mako_sh_assert_ne" }
+    if rt_id == SH_RT_ASSERT_EQ_STR { return "mako_sh_assert_eq_str" }
+    if rt_id == SH_RT_STR_INDEX { return "mako_sh_str_index" }
+    if rt_id == SH_RT_STR_LAST_INDEX { return "mako_sh_str_last_index" }
+    if rt_id == SH_RT_STR_CONTAINS { return "mako_sh_str_contains" }
+    if rt_id == SH_RT_STR_HAS_PREFIX { return "mako_sh_str_has_prefix" }
+    if rt_id == SH_RT_STR_HAS_SUFFIX { return "mako_sh_str_has_suffix" }
+    if rt_id == SH_RT_STR_COUNT { return "mako_sh_str_count" }
+    if rt_id == SH_RT_STR_TO_LOWER { return "mako_sh_str_to_lower" }
+    if rt_id == SH_RT_STR_TO_UPPER { return "mako_sh_str_to_upper" }
+    if rt_id == SH_RT_STR_REPEAT { return "mako_sh_str_repeat" }
+    if rt_id == SH_RT_STR_REPLACE { return "mako_sh_str_replace" }
+    if rt_id == SH_RT_PARSE_INT { return "mako_sh_parse_int" }
+    if rt_id == SH_RT_ARENA_NEW { return "mako_sh_arena_new" }
+    if rt_id == SH_RT_ARENA_TEXT { return "mako_sh_arena_text" }
+    if rt_id == SH_RT_ARENA_DESTROY { return "mako_sh_arena_destroy" }
+    if rt_id == SH_RT_DROP_SLICE { return "mako_sh_drop_slice" }
+    if rt_id == SH_RT_DROP_MAP { return "mako_sh_drop_map" }
+    if rt_id == SH_RT_STR_COMPARE { return "mako_sh_str_compare" }
+    if rt_id == SH_RT_STR_TRIM { return "mako_sh_str_trim" }
+    if rt_id == SH_RT_STR_TRIM_LEFT { return "mako_sh_str_trim_left" }
+    if rt_id == SH_RT_STR_TRIM_RIGHT { return "mako_sh_str_trim_right" }
+    if rt_id == SH_RT_STR_TRIM_SPACE { return "mako_sh_str_trim_space" }
+    if rt_id == SH_RT_STR_SPLIT { return "mako_sh_str_split" }
+    if rt_id == SH_RT_STR_JOIN { return "mako_sh_str_join" }
+    if rt_id == SH_RT_STR_FIELDS { return "mako_sh_str_fields" }
+    if rt_id == SH_RT_STR_CUT { return "mako_sh_str_cut" }
+    if rt_id == SH_RT_UTF8_DECODE_RUNE { return "mako_sh_utf8_decode_rune" }
+    if rt_id == SH_RT_UTF8_DECODE_SIZE { return "mako_sh_utf8_decode_size" }
+    if rt_id == SH_RT_UTF8_ENCODE_RUNE { return "mako_sh_utf8_encode_rune" }
+    if rt_id == SH_RT_UNICODE_TO_UPPER { return "mako_sh_unicode_to_upper" }
+    if rt_id == SH_RT_SHARE_INT { return "mako_sh_share_int" }
+    if rt_id == SH_RT_SHARE_GET { return "mako_sh_share_get" }
+    if rt_id == SH_RT_SHARE_SET { return "mako_sh_share_set" }
+    if rt_id == SH_RT_SHARE_ADD { return "mako_sh_share_add" }
+    if rt_id == SH_RT_BYTES_FROM_STR { return "mako_sh_bytes_from_str" }
+    if rt_id == SH_RT_SORT_INTS { return "mako_sh_sort_ints" }
+    if rt_id == SH_RT_RUNE_COUNT { return "mako_sh_rune_count" }
+    if rt_id == SH_RT_ARGS { return "mako_sh_args" }
+    if rt_id == SH_RT_ENV_SET { return "mako_sh_env_set" }
+    if rt_id == SH_RT_BASE64_ENCODE { return "mako_sh_base64_encode" }
+    if rt_id == SH_RT_BASE64_DECODE { return "mako_sh_base64_decode" }
+    if rt_id == SH_RT_ARENA_INTS { return "mako_sh_arena_ints" }
+    if rt_id == SH_RT_SHARE_CLONE { return "mako_sh_share_clone" }
+    if rt_id == SH_RT_SHARE_DROP { return "mako_sh_share_drop" }
+    if rt_id == SH_RT_ARENA_STAMP { return "mako_sh_arena_stamp" }
+    if rt_id == SH_RT_DROP_SB { return "mako_sh_drop_sb" }
+    if rt_id == SH_RT_DROP_STR { return "mako_sh_drop_str" }
+    if rt_id == SH_RT_CREW_CANCEL { return "mako_sh_crew_cancel" }
+    if rt_id == SH_RT_CREW_CANCELLED { return "mako_sh_crew_cancelled" }
+    if rt_id == SH_RT_CHAN_SELECT4 { return "mako_sh_chan_select4" }
+    if rt_id == SH_RT_STR_FROM_BYTES { return "mako_sh_str_from_bytes" }
+    if rt_id == SH_RT_SLICE_COPY { return "mako_sh_slice_copy" }
+    if rt_id == SH_RT_SORT_STRINGS { return "mako_sh_sort_strings" }
+    if rt_id == SH_RT_INT_TO_FLOAT { return "mako_sh_int_to_float" }
+    if rt_id == SH_RT_FLOAT_TO_INT { return "mako_sh_float_to_int" }
+    if rt_id == SH_RT_PRINT_RAW { return "mako_sh_print_raw" }
+    if rt_id == SH_RT_EPRINT_LINE { return "mako_sh_eprint_line" }
+    if rt_id == SH_RT_DBG_STR { return "mako_sh_dbg_str" }
+    if rt_id == SH_RT_FMT_SPRINTF1 { return "mako_sh_fmt_sprintf1" }
+    if rt_id == SH_RT_FMT_SPRINTF2 { return "mako_sh_fmt_sprintf2" }
+    if rt_id == SH_RT_MKDIR { return "mako_sh_mkdir" }
+    if rt_id == SH_RT_PATH_JOIN { return "mako_sh_path_join" }
+    if rt_id == SH_RT_NOW_MS { return "mako_sh_now_ms" }
+    if rt_id == SH_RT_LOG_INFO { return "mako_sh_log_info" }
+    if rt_id == SH_RT_LOG_WARN { return "mako_sh_log_warn" }
+    if rt_id == SH_RT_LOG_ERROR { return "mako_sh_log_error" }
+    if rt_id == SH_RT_METRIC_INC { return "mako_sh_metric_inc" }
+    if rt_id == SH_RT_METRIC_ADD { return "mako_sh_metric_add" }
+    if rt_id == SH_RT_METRIC_GET { return "mako_sh_metric_get" }
+    if rt_id == SH_RT_GAUGE_SET { return "mako_sh_gauge_set" }
+    if rt_id == SH_RT_GAUGE_ADD { return "mako_sh_gauge_add" }
+    if rt_id == SH_RT_GAUGE_GET { return "mako_sh_gauge_get" }
+    if rt_id == SH_RT_HIST_OBSERVE { return "mako_sh_hist_observe" }
+    if rt_id == SH_RT_HIST_COUNT { return "mako_sh_hist_count" }
+    if rt_id == SH_RT_HIST_SUM { return "mako_sh_hist_sum" }
+    if rt_id == SH_RT_HIST_AVG { return "mako_sh_hist_avg" }
+    if rt_id == SH_RT_METRICS_EXPORT { return "mako_sh_metrics_export" }
+    if rt_id == SH_RT_SHA256 { return "mako_sh_sha256" }
+    if rt_id == SH_RT_HMAC_SHA256 { return "mako_sh_hmac_sha256" }
+    if rt_id == SH_RT_BIN_ENCODE_INT { return "mako_sh_bin_encode_int" }
+    if rt_id == SH_RT_JSON_OBJECT { return "mako_sh_json_object" }
+    if rt_id == SH_RT_JSON_HAS { return "mako_sh_json_has" }
+    if rt_id == SH_RT_JSON_GET_STR { return "mako_sh_json_get_str" }
+    if rt_id == SH_RT_JSON_GET_INT { return "mako_sh_json_get_int" }
+    if rt_id == SH_RT_JSON_ARR_INTS3 { return "mako_sh_json_array_ints3" }
+    if rt_id == SH_RT_JSON_ARR_STRS2 { return "mako_sh_json_array_strings2" }
+    if rt_id == SH_RT_JSON_ARR_LEN { return "mako_sh_json_array_len" }
+    if rt_id == SH_RT_JSON_ARR_GET_INT { return "mako_sh_json_array_get_int" }
+    if rt_id == SH_RT_JSON_ARR_GET_STR { return "mako_sh_json_array_get_string" }
+    if rt_id == SH_RT_JSON_ARR_PUSH_INT { return "mako_sh_json_array_push_int" }
+    if rt_id == SH_RT_PB_ENC_VARINT { return "mako_sh_pb_encode_varint" }
+    if rt_id == SH_RT_PB_DEC_VARINT { return "mako_sh_pb_decode_varint" }
+    if rt_id == SH_RT_PB_VARINT_LEN { return "mako_sh_pb_varint_len" }
+    if rt_id == SH_RT_PB_ENC_KEY { return "mako_sh_pb_encode_key" }
+    if rt_id == SH_RT_PB_KEY_FIELD { return "mako_sh_pb_key_field" }
+    if rt_id == SH_RT_PB_KEY_WIRE { return "mako_sh_pb_key_wire" }
+    if rt_id == SH_RT_PB_ENC_SIMPLE { return "mako_sh_pb_encode_simple" }
+    if rt_id == SH_RT_PB_SIMPLE_NAME { return "mako_sh_pb_simple_name" }
+    if rt_id == SH_RT_PB_SIMPLE_ID { return "mako_sh_pb_simple_id" }
+    if rt_id == SH_RT_UUID_V4 { return "mako_sh_uuid_v4" }
+    if rt_id == SH_RT_UUID_NIL { return "mako_sh_uuid_nil" }
+    if rt_id == SH_RT_UUID_PARSE { return "mako_sh_uuid_parse" }
+    if rt_id == SH_RT_UUID_PARSE_OK { return "mako_sh_uuid_parse_ok" }
+    if rt_id == SH_RT_UUID_IS_NIL { return "mako_sh_uuid_is_nil" }
+    if rt_id == SH_RT_UUID_CHECK { return "mako_sh_uuid_check" }
+    if rt_id == SH_RT_WRAP_ERR_RES { return "mako_sh_wrap_err_res" }
+    if rt_id == SH_RT_ERROR_IS { return "mako_sh_error_is" }
+    if rt_id == SH_RT_ERROR_STRING { return "mako_sh_error_string" }
+    if rt_id == SH_RT_REGEX_MATCH { return "mako_sh_regex_match" }
+    if rt_id == SH_RT_REGEX_FIND { return "mako_sh_regex_find" }
+    if rt_id == SH_RT_REGEX_CAPTURE { return "mako_sh_regex_capture" }
+    if rt_id == SH_RT_DBG_INT { return "mako_sh_dbg_int" }
+    return "mako_sh_unknown"
+}
+
+fn sh_ty_is_tuple(ty: int) -> bool { return ty >= SH_TY_TUPLE_BASE and ty < SH_TY_STRUCT_BASE }
+fn sh_ty_is_struct(ty: int) -> bool { return ty >= SH_TY_STRUCT_BASE and ty < SH_TY_ENUM_BASE }
+fn sh_ty_is_enum(ty: int) -> bool { return ty >= SH_TY_ENUM_BASE and ty < SH_TY_IFACE_BASE }
+fn sh_ty_is_iface(ty: int) -> bool { return ty >= SH_TY_IFACE_BASE and ty < SH_TY_MAP_STR_BASE }
+fn sh_ty_is_map_str(ty: int) -> bool { return ty >= SH_TY_MAP_STR_BASE and ty < SH_TY_MAP_INT_BASE }
+fn sh_ty_is_map_int(ty: int) -> bool { return ty >= SH_TY_MAP_INT_BASE and ty < SH_TY_CHAN_BASE }
+fn sh_ty_is_map(ty: int) -> bool { return ty >= SH_TY_MAP_STR_BASE and ty < SH_TY_CHAN_BASE }
+fn sh_ty_is_chan(ty: int) -> bool { return ty == SH_TY_CHAN or (ty >= SH_TY_CHAN_BASE and ty < SH_TY_SLICE_BASE) }
+fn sh_ty_chan_elem(ty: int) -> int {
+    if ty >= SH_TY_CHAN_BASE and ty < SH_TY_SLICE_BASE { return ty - SH_TY_CHAN_BASE }
+    return SH_TY_INT
+}
+fn sh_ty_is_slice(ty: int) -> bool { return ty >= SH_TY_SLICE_BASE }
+
+fn sh_ty_struct_idx(ty: int) -> int { return ty - SH_TY_STRUCT_BASE }
+fn sh_ty_enum_idx(ty: int) -> int { return ty - SH_TY_ENUM_BASE }
+fn sh_ty_iface_idx(ty: int) -> int { return ty - SH_TY_IFACE_BASE }
+fn sh_ty_slice_elem(ty: int) -> int { return ty - SH_TY_SLICE_BASE }
+fn sh_ty_map_val(ty: int) -> int {
+    if sh_ty_is_map_int(ty) { return ty - SH_TY_MAP_INT_BASE }
+    return ty - SH_TY_MAP_STR_BASE
+}
+
+fn sh_find_struct(structs: []ShStructDef, name: string) -> int {
+    let mut i = 0
+    while i < len(structs) {
+        if structs[i].name == name { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sh_find_field(structs: []ShStructDef, fields: []ShFieldDef, struct_idx: int, name: string) -> int {
+    let s = structs[struct_idx]
+    let mut i = 0
+    while i < s.field_count {
+        if fields[s.field_start + i].name == name { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sh_find_enum(enums: []ShEnumDef, name: string) -> int {
+    let mut i = 0
+    while i < len(enums) {
+        if enums[i].name == name { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sh_find_variant_in_enum(enums: []ShEnumDef, variants: []ShVariantDef, enum_idx: int, vname: string) -> int {
+    let e = enums[enum_idx]
+    let mut i = 0
+    while i < e.var_count {
+        if variants[e.var_start + i].name == vname { return e.var_start + i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sh_find_variant_global(variants: []ShVariantDef, vname: string) -> int {
+    let mut i = 0
+    while i < len(variants) {
+        if variants[i].name == vname { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sh_find_iface(ifaces: []ShIfaceDef, name: string) -> int {
+    let mut i = 0
+    while i < len(ifaces) {
+        if ifaces[i].name == name { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sh_find_iface_meth(ifaces: []ShIfaceDef, imeths: []ShIfaceMeth, iface_idx: int, mname: string) -> int {
+    let d = ifaces[iface_idx]
+    let mut i = 0
+    while i < d.meth_count {
+        if imeths[d.meth_start + i].name == mname { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sh_find_const(consts: []ShConstDef, name: string) -> int {
+    let mut i = 0
+    while i < len(consts) {
+        if consts[i].name == name { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sh_find_fn(fns: []ShFnDef, name: string) -> int {
+    let mut i = 0
+    while i < len(fns) {
+        if fns[i].name == name { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sh_find_local(locals: []ShLocalVar, name: string) -> int {
+    let mut i = len(locals) - 1
+    while i >= 0 {
+        if locals[i].name == name { return i }
+        i = i - 1
+    }
+    return -1
+}
+
+fn sh_find_matching_kind(tok_kind: []int, open_idx: int) -> int {
+    let n = len(tok_kind)
+    if open_idx < 0 or open_idx >= n { return -1 }
+    let open = tok_kind[open_idx]
+    let mut close = -1
+    if open == TK_LPAREN { close = TK_RPAREN }
+    if open == TK_LBRACE { close = TK_RBRACE }
+    if open == TK_LBRACKET { close = TK_RBRACKET }
+    if open == TK_LT { close = TK_GT }
+    if close < 0 { return -1 }
+    let mut depth = 1
+    let mut i = open_idx + 1
+    while i < n {
+        if tok_kind[i] == open { depth = depth + 1 }
+        if tok_kind[i] == close {
+            depth = depth - 1
+            if depth == 0 { return i }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sh_parse_int_lit(text: string) -> int {
+    let n = str_len(text)
+    if n == 0 { return 0 }
+    if n >= 2 and str_byte_at(text, 0) == 48 {
+        let b1 = str_byte_at(text, 1)
+        if b1 == 120 or b1 == 88 {
+            let mut acc = 0
+            let mut i = 2
+            while i < n {
+                let c = str_byte_at(text, i)
+                if c != 95 {
+                    let mut d = 0
+                    if c >= 48 and c <= 57 { d = c - 48 }
+                    else if c >= 65 and c <= 70 { d = c - 55 }
+                    else if c >= 97 and c <= 102 { d = c - 87 }
+                    acc = acc * 16 + d
+                }
+                i = i + 1
+            }
+            return acc
+        }
+        if b1 == 98 or b1 == 66 {
+            let mut acc = 0
+            let mut i = 2
+            while i < n {
+                let c = str_byte_at(text, i)
+                if c == 48 or c == 49 { acc = acc * 2 + (c - 48) }
+                i = i + 1
+            }
+            return acc
+        }
+        if b1 == 111 or b1 == 79 {
+            let mut acc = 0
+            let mut i = 2
+            while i < n {
+                let c = str_byte_at(text, i)
+                if c >= 48 and c <= 55 { acc = acc * 8 + (c - 48) }
+                i = i + 1
+            }
+            return acc
+        }
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let c = str_byte_at(text, i)
+        if c >= 48 and c <= 57 { acc = acc * 10 + (c - 48) }
+        i = i + 1
+    }
+    return acc
+}
+
+fn sh_unescape_span(source: string, start: int, end_pos: int) -> string {
+    let sb = str_builder()
+    let mut i = start + 1
+    let end = end_pos - 1
+    while i < end {
+        let c = str_byte_at(source, i)
+        if c == 92 and i + 1 < end {
+            let nxt = str_byte_at(source, i + 1)
+            if nxt == 110 { builder_write_byte(sb, byte(10)) }
+            else if nxt == 114 { builder_write_byte(sb, byte(13)) }
+            else if nxt == 116 { builder_write_byte(sb, byte(9)) }
+            else if nxt == 92 { builder_write_byte(sb, byte(92)) }
+            else if nxt == 34 { builder_write_byte(sb, byte(34)) }
+            else if nxt == 39 { builder_write_byte(sb, byte(39)) }
+            else if nxt == 48 { builder_write_byte(sb, byte(0)) }
+            else { builder_write_byte(sb, byte(nxt)) }
+            i = i + 2
+        } else {
+            builder_write_byte(sb, byte(c))
+            i = i + 1
+        }
+    }
+    return builder_string(sb)
+}
+
+// Parse any Mako type starting at `pos`. Returns `[ty, next_pos]` (or `[-1, pos]`).
+fn sh_parse_type(
+    source: string,
+    tok_kind: []int,
+    tok_start: []int,
+    tok_end: []int,
+    pos: int,
+    structs: []ShStructDef,
+    enums: []ShEnumDef,
+    ifaces: []ShIfaceDef
+) -> []int {
+    let ntok = len(tok_kind)
+    if pos >= ntok { return [-1, pos] }
+    let kind = tok_kind[pos]
+    // Tuple type `(T1, T2, ...)`
+    if kind == TK_LPAREN {
+        let mut cur = pos + 1
+        let mut cnt = 0
+        while cur < ntok and tok_kind[cur] != TK_RPAREN {
+            let sub = sh_parse_type(source, tok_kind, tok_start, tok_end, cur, structs, enums, ifaces)
+            if sub[0] < 0 { return [-1, pos] }
+            cnt = cnt + 1
+            cur = sub[1]
+            if cur < ntok and tok_kind[cur] == TK_COMMA { cur = cur + 1 }
+        }
+        if cur >= ntok or tok_kind[cur] != TK_RPAREN { return [-1, cur] }
+        return [SH_TY_TUPLE_BASE + cnt, cur + 1]
+    }
+    // Function type `fn(T1, T2) -> R`
+    if kind == TK_FN {
+        let mut cur = pos + 1
+        if cur < ntok and tok_kind[cur] == TK_LPAREN {
+            let close = sh_find_matching_kind(tok_kind, cur)
+            if close < 0 { return [-1, cur] }
+            cur = close + 1
+            if cur < ntok and tok_kind[cur] == TK_ARROW {
+                let rt = sh_parse_type(source, tok_kind, tok_start, tok_end, cur + 1, structs, enums, ifaces)
+                if rt[0] < 0 { return [-1, cur] }
+                cur = rt[1]
+            }
+            return [SH_TY_FN, cur]
+        }
+        return [-1, pos]
+    }
+    // Slice / array type `[]T` or `[T]`
+    if kind == TK_LBRACKET {
+        let mut inner_pos = pos + 1
+        let go_style = inner_pos < ntok and tok_kind[inner_pos] == TK_RBRACKET
+        if go_style { inner_pos = inner_pos + 1 }
+        let inner = sh_parse_type(source, tok_kind, tok_start, tok_end, inner_pos, structs, enums, ifaces)
+        if inner[0] < 0 { return [-1, pos] }
+        let mut nxt = inner[1]
+        if not go_style {
+            if nxt >= ntok or tok_kind[nxt] != TK_RBRACKET { return [-1, nxt] }
+            nxt = nxt + 1
+        }
+        return [inner[0] + SH_TY_SLICE_BASE, nxt]
+    }
+    if kind == TK_IDENT {
+        let name = source[tok_start[pos]:tok_end[pos]]
+        // `map[K]V`
+        if name == "map" and pos + 1 < ntok and tok_kind[pos + 1] == TK_LBRACKET {
+            let kt = sh_parse_type(source, tok_kind, tok_start, tok_end, pos + 2, structs, enums, ifaces)
+            if kt[0] < 0 or kt[1] >= ntok or tok_kind[kt[1]] != TK_RBRACKET { return [-1, pos] }
+            let vt = sh_parse_type(source, tok_kind, tok_start, tok_end, kt[1] + 1, structs, enums, ifaces)
+            if vt[0] < 0 { return [-1, pos] }
+            let base = if kt[0] == SH_TY_STRING { SH_TY_MAP_STR_BASE } else { SH_TY_MAP_INT_BASE }
+            return [base + vt[0], vt[1]]
+        }
+        // `List<T>` or `List[T]` -> slice `[]T`
+        if name == "List" and pos + 1 < ntok and (tok_kind[pos + 1] == TK_LT or tok_kind[pos + 1] == TK_LBRACKET) {
+            let et = sh_parse_type(source, tok_kind, tok_start, tok_end, pos + 2, structs, enums, ifaces)
+            if et[0] >= 0 and et[1] < ntok and (tok_kind[et[1]] == TK_GT or tok_kind[et[1]] == TK_RBRACKET) {
+                return [et[0] + SH_TY_SLICE_BASE, et[1] + 1]
+            }
+        }
+        // `chan[T]`
+        if name == "chan" {
+            let mut nxt = pos + 1
+            let mut ety = SH_TY_INT
+            if nxt < ntok and (tok_kind[nxt] == TK_LBRACKET or tok_kind[nxt] == TK_LT) {
+                let et = sh_parse_type(source, tok_kind, tok_start, tok_end, nxt + 1, structs, enums, ifaces)
+                if et[0] >= 0 and et[0] < 1000 { ety = et[0] }
+                let close = sh_find_matching_kind(tok_kind, nxt)
+                if close >= 0 { nxt = close + 1 }
+            }
+            return [SH_TY_CHAN_BASE + ety, nxt]
+        }
+        if name == "int" or name == "int64" or name == "int32" or name == "int16" or name == "int8" or name == "uint" or name == "uint64" or name == "uint32" or name == "uint16" or name == "uint8" or name == "byte" or name == "rune" {
+            return [SH_TY_INT, pos + 1]
+        }
+        if name == "bool" { return [SH_TY_BOOL, pos + 1] }
+        if name == "float" or name == "float64" or name == "float32" { return [SH_TY_FLOAT, pos + 1] }
+        if name == "string" { return [SH_TY_STRING, pos + 1] }
+        if name == "StrBuilder" { return [SH_TY_BUILDER, pos + 1] }
+        if name == "Actor" { return [SH_TY_ACTOR, pos + 1] }
+        // Optional generic type args `[T, ...]` or `<T, ...>`
+        let mut nxt = pos + 1
+        if nxt < ntok and (tok_kind[nxt] == TK_LBRACKET or tok_kind[nxt] == TK_LT) {
+            let close = sh_find_matching_kind(tok_kind, nxt)
+            if close >= 0 { nxt = close + 1 }
+        }
+        let si = sh_find_struct(structs, name)
+        if si >= 0 { return [SH_TY_STRUCT_BASE + si, nxt] }
+        let ei = sh_find_enum(enums, name)
+        if ei >= 0 { return [SH_TY_ENUM_BASE + ei, nxt] }
+        let ii = sh_find_iface(ifaces, name)
+        if ii >= 0 { return [SH_TY_IFACE_BASE + ii, nxt] }
+        // Generic type parameter (e.g. `T`, `U`, `K`, `V`, `E`) -> uniform 64-bit word
+        return [SH_TY_ANY, nxt]
+    }
+    return [-1, pos]
+}
+
+fn sh_clone_exprs(xs: []ShExpr) -> []ShExpr {
+    let mut out = make([]ShExpr, 0, len(xs))
+    let mut i = 0
+    while i < len(xs) { out = append(out, xs[i]); i = i + 1 }
+    return out
+}
+
+fn sh_clone_ints(xs: []int) -> []int {
+    let mut out = make([]int, 0, len(xs))
+    let mut i = 0
+    while i < len(xs) { out = append(out, xs[i]); i = i + 1 }
+    return out
+}
+
+fn sh_clone_insts(xs: []ShInst) -> []ShInst {
+    let mut out = make([]ShInst, 0, len(xs))
+    let mut i = 0
+    while i < len(xs) { out = append(out, xs[i]); i = i + 1 }
+    return out
+}
+
+fn sh_clone_strings(xs: []string) -> []string {
+    let mut out = make([]string, 0, len(xs))
+    let mut i = 0
+    while i < len(xs) { out = append(out, xs[i]); i = i + 1 }
+    return out
+}
+
+fn sh_expr_err(pos: int, msg: string) -> ShExprParse {
+    return ShExprParse {
+        nodes: make([]ShExpr, 0, 0), args: make([]int, 0, 0), field_toks: make([]int, 0, 0),
+        root: -1, next: pos, ok: false, error: msg,
+    }
+}
+
+fn sh_bin_prec(kind: int) -> int {
+    if kind == TK_PIPE_PIPE or kind == TK_OR { return 1 }
+    if kind == TK_AMP_AMP or kind == TK_AND { return 2 }
+    if kind == TK_EQ_EQ or kind == TK_BANG_EQ { return 3 }
+    if kind == TK_LT or kind == TK_LE or kind == TK_GT or kind == TK_GE { return 4 }
+    if kind == TK_PIPE { return 5 }
+    if kind == TK_CARET { return 6 }
+    if kind == TK_AMP or kind == TK_AMP_CARET { return 7 }
+    if kind == TK_SHL or kind == TK_SHR { return 8 }
+    if kind == TK_PLUS or kind == TK_MINUS { return 9 }
+    if kind == TK_STAR or kind == TK_SLASH or kind == TK_PERCENT { return 10 }
+    return -1
+}
+
+fn sh_parse_atom(
+    source: string,
+    tok_kind: []int,
+    tok_start: []int,
+    tok_end: []int,
+    tok_line: []int,
+    pos: int,
+    structs: []ShStructDef,
+    enums: []ShEnumDef,
+    ifaces: []ShIfaceDef,
+    allow_struct_lit: bool,
+    nodes_in: []ShExpr,
+    args_in: []int,
+    field_toks_in: []int
+) -> ShExprParse {
+    let ntok = len(tok_kind)
+    if pos >= ntok or tok_kind[pos] == TK_EOF {
+        return sh_expr_err(pos, "expected expression")
+    }
+    let tk = tok_kind[pos]
+    let mut nodes = sh_clone_exprs(nodes_in)
+    let mut args = sh_clone_ints(args_in)
+    let mut ftoks = sh_clone_ints(field_toks_in)
+
+    // Closure expression: `fn(p1: T1, ...) [-> R] { body }`
+    if tk == TK_FN and pos + 1 < ntok and tok_kind[pos + 1] == TK_LPAREN {
+        let lp = pos + 1
+        let rp = sh_find_matching_kind(tok_kind, lp)
+        if rp < 0 { return sh_expr_err(lp, "unterminated closure parameter list") }
+        let mut cur = rp + 1
+        if cur < ntok and tok_kind[cur] == TK_ARROW {
+            let rt = sh_parse_type(source, tok_kind, tok_start, tok_end, cur + 1, structs, enums, ifaces)
+            if rt[0] < 0 { return sh_expr_err(cur + 1, "invalid closure return type") }
+            cur = rt[1]
+        }
+        if cur >= ntok or tok_kind[cur] != TK_LBRACE {
+            return sh_expr_err(cur, "expected `{` for closure body")
+        }
+        let rb = sh_find_matching_kind(tok_kind, cur)
+        if rb < 0 { return sh_expr_err(cur, "unterminated closure body") }
+        let root = len(nodes)
+        // tok = pos (fn), a = rp (end of params), b = cur + 1 (body start), c = rb (body end)
+        nodes = append(nodes, ShExpr { kind: SHE_CLOSURE, tok: pos, a: rp, b: cur + 1, c: rb })
+        return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: rb + 1, ok: true, error: "" }
+    }
+
+    // Pipe lambda: `|x| expr`, `|x, y| expr`, `|x| { ... }`
+    if tk == TK_PIPE {
+        let mut pclose = pos + 1
+        while pclose < ntok and tok_kind[pclose] != TK_PIPE { pclose = pclose + 1 }
+        if pclose >= ntok { return sh_expr_err(pos, "unterminated pipe lambda parameter list") }
+        let mut bstart = pclose + 1
+        let mut bend = bstart
+        let mut nxt = bstart
+        if bstart < ntok and tok_kind[bstart] == TK_LBRACE {
+            let rb = sh_find_matching_kind(tok_kind, bstart)
+            if rb < 0 { return sh_expr_err(bstart, "unterminated pipe lambda body") }
+            bstart = bstart + 1
+            bend = rb
+            nxt = rb + 1
+        } else {
+            let bparse = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, bstart, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+            if not bparse.ok { return bparse }
+            bend = bparse.next
+            nxt = bparse.next
+        }
+        let root = len(nodes)
+        nodes = append(nodes, ShExpr { kind: SHE_PIPE_LAMBDA, tok: pos, a: pclose, b: bstart, c: bend })
+        return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: nxt, ok: true, error: "" }
+    }
+
+    // `fan(xs, mapper)`, `fan [fn() { ... }, ...]`, or `fan { expr1, expr2, ... }`
+    if tk == TK_FAN {
+        if pos + 1 < ntok and tok_kind[pos + 1] == TK_LPAREN {
+            let xs_p = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, pos + 2, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+            if not xs_p.ok { return xs_p }
+            nodes = sh_clone_exprs(xs_p.nodes)
+            args = sh_clone_ints(xs_p.args)
+            ftoks = sh_clone_ints(xs_p.field_toks)
+            let mut cur = xs_p.next
+            if cur >= ntok or tok_kind[cur] != TK_COMMA {
+                return sh_expr_err(cur, "expected `,` in fan(xs, mapper)")
+            }
+            let mp = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur + 1, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+            if not mp.ok { return mp }
+            nodes = sh_clone_exprs(mp.nodes)
+            args = sh_clone_ints(mp.args)
+            ftoks = sh_clone_ints(mp.field_toks)
+            cur = mp.next
+            if cur >= ntok or tok_kind[cur] != TK_RPAREN {
+                return sh_expr_err(cur, "expected `)` after fan(xs, mapper)")
+            }
+            let root = len(nodes)
+            nodes = append(nodes, ShExpr { kind: SHE_FAN, tok: pos, a: 2, b: xs_p.root, c: mp.root })
+            return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: cur + 1, ok: true, error: "" }
+        }
+        if pos + 1 < ntok and tok_kind[pos + 1] == TK_LBRACE {
+            let lb = pos + 1
+            let rb = sh_find_matching_kind(tok_kind, lb)
+            if rb < 0 { return sh_expr_err(lb, "unterminated fan block") }
+            let root = len(nodes)
+            nodes = append(nodes, ShExpr { kind: SHE_FAN, tok: pos, a: 1, b: lb + 1, c: rb })
+            return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: rb + 1, ok: true, error: "" }
+        }
+        let inner = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, pos + 1, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+        if not inner.ok { return inner }
+        nodes = sh_clone_exprs(inner.nodes)
+        args = sh_clone_ints(inner.args)
+        ftoks = sh_clone_ints(inner.field_toks)
+        let root = len(nodes)
+        nodes = append(nodes, ShExpr { kind: SHE_FAN, tok: pos, a: 0, b: inner.root, c: -1 })
+        return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: inner.next, ok: true, error: "" }
+    }
+
+    // Match expression: `match scrut { pat => expr, ... }`
+    if tk == TK_MATCH {
+        let scrut = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, pos + 1, structs, enums, ifaces, false, 0, nodes, args, ftoks)
+        if not scrut.ok { return scrut }
+        let lb = scrut.next
+        if lb >= ntok or tok_kind[lb] != TK_LBRACE {
+            return sh_expr_err(lb, "expected `{` after match scrutinee")
+        }
+        let rb = sh_find_matching_kind(tok_kind, lb)
+        if rb < 0 { return sh_expr_err(lb, "unterminated match expression") }
+        nodes = sh_clone_exprs(scrut.nodes)
+        args = sh_clone_ints(scrut.args)
+        ftoks = sh_clone_ints(scrut.field_toks)
+        let root = len(nodes)
+        nodes = append(nodes, ShExpr { kind: SHE_MATCH, tok: pos, a: scrut.root, b: lb + 1, c: rb })
+        return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: rb + 1, ok: true, error: "" }
+    }
+
+    // Inline if/else expression: `if cond { a } else if cond2 { b } else { c }`
+    if tk == TK_IF {
+        let cond = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, pos + 1, structs, enums, ifaces, false, 0, nodes, args, ftoks)
+        if not cond.ok { return cond }
+        let mut cur = cond.next
+        if cur >= ntok or tok_kind[cur] != TK_LBRACE {
+            return sh_expr_err(cur, "expected `{` after if-expression condition")
+        }
+        let then_e = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur + 1, structs, enums, ifaces, true, 0, cond.nodes, cond.args, cond.field_toks)
+        if not then_e.ok { return then_e }
+        cur = then_e.next
+        if cur >= ntok or tok_kind[cur] != TK_RBRACE {
+            return sh_expr_err(cur, "expected `}` after if-expression then branch")
+        }
+        cur = cur + 1
+        if cur >= ntok or tok_kind[cur] != TK_ELSE {
+            return sh_expr_err(cur, "expected `else` in if-expression")
+        }
+        cur = cur + 1
+        let mut else_root = -1
+        if cur < ntok and tok_kind[cur] == TK_IF {
+            let else_if = sh_parse_atom(source, tok_kind, tok_start, tok_end, tok_line, cur, structs, enums, ifaces, true, then_e.nodes, then_e.args, then_e.field_toks)
+            if not else_if.ok { return else_if }
+            nodes = sh_clone_exprs(else_if.nodes)
+            args = sh_clone_ints(else_if.args)
+            ftoks = sh_clone_ints(else_if.field_toks)
+            else_root = else_if.root
+            cur = else_if.next
+        } else {
+            if cur >= ntok or tok_kind[cur] != TK_LBRACE {
+                return sh_expr_err(cur, "expected `{` after else in if-expression")
+            }
+            let else_e = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur + 1, structs, enums, ifaces, true, 0, then_e.nodes, then_e.args, then_e.field_toks)
+            if not else_e.ok { return else_e }
+            cur = else_e.next
+            if cur >= ntok or tok_kind[cur] != TK_RBRACE {
+                return sh_expr_err(cur, "expected `}` after if-expression else branch")
+            }
+            cur = cur + 1
+            nodes = sh_clone_exprs(else_e.nodes)
+            args = sh_clone_ints(else_e.args)
+            ftoks = sh_clone_ints(else_e.field_toks)
+            else_root = else_e.root
+        }
+        let root = len(nodes)
+        nodes = append(nodes, ShExpr { kind: SHE_IF, tok: pos, a: cond.root, b: then_e.root, c: else_root })
+        return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: cur, ok: true, error: "" }
+    }
+
+    // `make([]T, len[, cap])` or `make(map[K]V[, hint])`
+    if tk == TK_IDENT and source[tok_start[pos]:tok_end[pos]] == "make" and pos + 1 < ntok and tok_kind[pos + 1] == TK_LPAREN {
+        let ty_res = sh_parse_type(source, tok_kind, tok_start, tok_end, pos + 2, structs, enums, ifaces)
+        if ty_res[0] < 0 { return sh_expr_err(pos + 2, "invalid type in make()") }
+        let mut cur = ty_res[1]
+        let mut len_root = -1
+        let mut cap_root = -1
+        if cur < ntok and tok_kind[cur] == TK_COMMA {
+            let lres = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur + 1, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+            if not lres.ok { return lres }
+            nodes = sh_clone_exprs(lres.nodes)
+            args = sh_clone_ints(lres.args)
+            ftoks = sh_clone_ints(lres.field_toks)
+            len_root = lres.root
+            cur = lres.next
+        }
+        if cur < ntok and tok_kind[cur] == TK_COMMA {
+            let cres = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur + 1, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+            if not cres.ok { return cres }
+            nodes = sh_clone_exprs(cres.nodes)
+            args = sh_clone_ints(cres.args)
+            ftoks = sh_clone_ints(cres.field_toks)
+            cap_root = cres.root
+            cur = cres.next
+        }
+        if cur >= ntok or tok_kind[cur] != TK_RPAREN {
+            return sh_expr_err(cur, "expected `)` after make()")
+        }
+        let root = len(nodes)
+        nodes = append(nodes, ShExpr { kind: SHE_MAKE, tok: pos, a: ty_res[0], b: len_root, c: cap_root })
+        return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: cur + 1, ok: true, error: "" }
+    }
+
+    if tk == TK_INT {
+        let root = len(nodes)
+        nodes = append(nodes, ShExpr { kind: SHE_INT, tok: pos, a: -1, b: -1, c: -1 })
+        return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: pos + 1, ok: true, error: "" }
+    }
+    if tk == TK_FLOAT {
+        let root = len(nodes)
+        nodes = append(nodes, ShExpr { kind: SHE_FLOAT, tok: pos, a: -1, b: -1, c: -1 })
+        return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: pos + 1, ok: true, error: "" }
+    }
+    if tk == TK_STRING {
+        let root = len(nodes)
+        nodes = append(nodes, ShExpr { kind: SHE_STR, tok: pos, a: -1, b: -1, c: -1 })
+        return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: pos + 1, ok: true, error: "" }
+    }
+    if tk == TK_FSTRING {
+        let root = len(nodes)
+        nodes = append(nodes, ShExpr { kind: SHE_FSTR, tok: pos, a: -1, b: -1, c: -1 })
+        return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: pos + 1, ok: true, error: "" }
+    }
+    if tk == TK_TRUE or tk == TK_FALSE {
+        let root = len(nodes)
+        nodes = append(nodes, ShExpr { kind: SHE_BOOL, tok: pos, a: -1, b: -1, c: -1 })
+        return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: pos + 1, ok: true, error: "" }
+    }
+    if tk == TK_IDENT {
+        let root = len(nodes)
+        nodes = append(nodes, ShExpr { kind: SHE_IDENT, tok: pos, a: -1, b: -1, c: -1 })
+        return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: pos + 1, ok: true, error: "" }
+    }
+    if tk == TK_MINUS or tk == TK_BANG or tk == TK_NOT or tk == TK_CARET {
+        let inner = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, pos + 1, structs, enums, ifaces, allow_struct_lit, 11, nodes, args, ftoks)
+        if not inner.ok { return inner }
+        nodes = sh_clone_exprs(inner.nodes)
+        args = sh_clone_ints(inner.args)
+        ftoks = sh_clone_ints(inner.field_toks)
+        let root = len(nodes)
+        nodes = append(nodes, ShExpr { kind: SHE_UNARY, tok: pos, a: inner.root, b: -1, c: -1 })
+        return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: inner.next, ok: true, error: "" }
+    }
+    // Parenthesized expression or tuple literal `(a, b, ...)`
+    if tk == TK_LPAREN {
+        let inner = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, pos + 1, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+        if not inner.ok { return inner }
+        if inner.next < ntok and tok_kind[inner.next] == TK_COMMA {
+            nodes = sh_clone_exprs(inner.nodes)
+            args = sh_clone_ints(inner.args)
+            ftoks = sh_clone_ints(inner.field_toks)
+            let mut elems: []int = [inner.root]
+            let mut cur = inner.next + 1
+            while cur < ntok and tok_kind[cur] != TK_RPAREN {
+                let elem = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+                if not elem.ok { return elem }
+                nodes = sh_clone_exprs(elem.nodes)
+                args = sh_clone_ints(elem.args)
+                ftoks = sh_clone_ints(elem.field_toks)
+                elems = append(elems, elem.root)
+                cur = elem.next
+                if cur < ntok and tok_kind[cur] == TK_COMMA { cur = cur + 1; continue }
+                break
+            }
+            if cur >= ntok or tok_kind[cur] != TK_RPAREN {
+                return sh_expr_err(cur, "expected `)` after tuple literal")
+            }
+            let tstart = len(args)
+            let mut k = 0
+            while k < len(elems) { args = append(args, elems[k]); ftoks = append(ftoks, -1); k = k + 1 }
+            let root = len(nodes)
+            nodes = append(nodes, ShExpr { kind: SHE_TUPLE, tok: pos, a: -1, b: tstart, c: len(elems) })
+            return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: cur + 1, ok: true, error: "" }
+        }
+        if inner.next >= ntok or tok_kind[inner.next] != TK_RPAREN {
+            return sh_expr_err(inner.next, "expected `)`")
+        }
+        return ShExprParse {
+            nodes: inner.nodes, args: inner.args, field_toks: inner.field_toks,
+            root: inner.root, next: inner.next + 1, ok: true, error: "",
+        }
+    }
+    if tk == TK_LBRACKET {
+        // `[]byte(expr)` conversion expression
+        if pos + 3 < ntok and tok_kind[pos + 1] == TK_RBRACKET and tok_kind[pos + 2] == TK_IDENT and source[tok_start[pos + 2]:tok_end[pos + 2]] == "byte" and tok_kind[pos + 3] == TK_LPAREN {
+            let inner = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, pos + 4, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+            if not inner.ok { return inner }
+            if inner.next >= ntok or tok_kind[inner.next] != TK_RPAREN {
+                return sh_expr_err(inner.next, "expected `)` after []byte(...)")
+            }
+            nodes = sh_clone_exprs(inner.nodes)
+            args = sh_clone_ints(inner.args)
+            ftoks = sh_clone_ints(inner.field_toks)
+            let root = len(nodes)
+            nodes = append(nodes, ShExpr { kind: SHE_BYTES_CAST, tok: pos, a: inner.root, b: -1, c: -1 })
+            return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: inner.next + 1, ok: true, error: "" }
+        }
+        let mut cur = pos + 1
+        let mut elem_roots: []int = []
+        while cur < ntok and tok_kind[cur] != TK_RBRACKET {
+            let elem = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+            if not elem.ok { return elem }
+            nodes = sh_clone_exprs(elem.nodes)
+            args = sh_clone_ints(elem.args)
+            ftoks = sh_clone_ints(elem.field_toks)
+            elem_roots = append(elem_roots, elem.root)
+            cur = elem.next
+            if cur < ntok and tok_kind[cur] == TK_COMMA { cur = cur + 1; continue }
+            break
+        }
+        if cur >= ntok or tok_kind[cur] != TK_RBRACKET {
+            return sh_expr_err(cur, "expected `]` after array literal")
+        }
+        let estart = len(args)
+        let mut k = 0
+        while k < len(elem_roots) {
+            args = append(args, elem_roots[k])
+            ftoks = append(ftoks, -1)
+            k = k + 1
+        }
+        let root = len(nodes)
+        nodes = append(nodes, ShExpr { kind: SHE_ARRAY, tok: pos, a: -1, b: estart, c: len(elem_roots) })
+        return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: cur + 1, ok: true, error: "" }
+    }
+    return sh_expr_err(pos, "unexpected token in expression: " + source[tok_start[pos]:tok_end[pos]])
+}
+
+fn sh_parse_expr_rec(
+    source: string,
+    tok_kind: []int,
+    tok_start: []int,
+    tok_end: []int,
+    tok_line: []int,
+    pos: int,
+    structs: []ShStructDef,
+    enums: []ShEnumDef,
+    ifaces: []ShIfaceDef,
+    allow_struct_lit: bool,
+    min_prec: int,
+    nodes_in: []ShExpr,
+    args_in: []int,
+    field_toks_in: []int
+) -> ShExprParse {
+    let ntok = len(tok_kind)
+    let first = sh_parse_atom(source, tok_kind, tok_start, tok_end, tok_line, pos, structs, enums, ifaces, allow_struct_lit, nodes_in, args_in, field_toks_in)
+    if not first.ok { return first }
+    let mut nodes = sh_clone_exprs(first.nodes)
+    let mut args = sh_clone_ints(first.args)
+    let mut ftoks = sh_clone_ints(first.field_toks)
+    let mut root = first.root
+    let mut cur = first.next
+
+    // Postfix operators: generic type args, struct literal (+ ..base), call, index/slice, field/tuple.N, ?
+    while cur < ntok {
+        // Generic type application on struct literal or call: `Box[int] { ... }` or `id[int](x)` or `chan_open[int](4)`
+        if nodes[root].kind == SHE_IDENT and tok_kind[cur] == TK_LBRACKET and (cur == 0 or tok_line[cur] == tok_line[cur - 1]) {
+            let close = sh_find_matching_kind(tok_kind, cur)
+            if close > cur and close + 1 < ntok {
+                let after = tok_kind[close + 1]
+                if after == TK_LPAREN or (allow_struct_lit and after == TK_LBRACE) {
+                    // Store first type-arg token in node.a for type inference, skip `[...]`
+                    let mut idn = nodes[root]
+                    idn.a = cur + 1
+                    nodes[root] = idn
+                    cur = close + 1
+                    continue
+                }
+            }
+        }
+        // Struct literal `Name { field: val, ..base }`
+        if allow_struct_lit and tok_kind[cur] == TK_LBRACE and nodes[root].kind == SHE_IDENT {
+            let sname_tok = nodes[root].tok
+            if sh_find_struct(structs, source[tok_start[sname_tok]:tok_end[sname_tok]]) >= 0 {
+                cur = cur + 1
+                let mut f_names: []int = []
+                let mut f_vals: []int = []
+                let mut base_root = -1
+                while cur < ntok and tok_kind[cur] != TK_RBRACE {
+                    if tok_kind[cur] == TK_DOT_DOT {
+                        let br = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur + 1, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+                        if not br.ok { return br }
+                        nodes = sh_clone_exprs(br.nodes)
+                        args = sh_clone_ints(br.args)
+                        ftoks = sh_clone_ints(br.field_toks)
+                        base_root = br.root
+                        cur = br.next
+                        if cur < ntok and tok_kind[cur] == TK_COMMA { cur = cur + 1; continue }
+                        break
+                    }
+                    if tok_kind[cur] != TK_IDENT or cur + 1 >= ntok or tok_kind[cur + 1] != TK_COLON {
+                        return sh_expr_err(cur, "expected `field: value` in struct literal")
+                    }
+                    let ftok = cur
+                    cur = cur + 2
+                    let val = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+                    if not val.ok { return val }
+                    nodes = sh_clone_exprs(val.nodes)
+                    args = sh_clone_ints(val.args)
+                    ftoks = sh_clone_ints(val.field_toks)
+                    f_names = append(f_names, ftok)
+                    f_vals = append(f_vals, val.root)
+                    cur = val.next
+                    if cur < ntok and tok_kind[cur] == TK_COMMA { cur = cur + 1; continue }
+                    break
+                }
+                if cur >= ntok or tok_kind[cur] != TK_RBRACE {
+                    return sh_expr_err(cur, "expected `}` after struct literal")
+                }
+                let fstart = len(args)
+                let mut k = 0
+                while k < len(f_vals) {
+                    args = append(args, f_vals[k])
+                    ftoks = append(ftoks, f_names[k])
+                    k = k + 1
+                }
+                let sroot = len(nodes)
+                // a = base_root (-1 if no ..base update)
+                nodes = append(nodes, ShExpr { kind: SHE_STRUCT, tok: sname_tok, a: base_root, b: fstart, c: len(f_vals) })
+                root = sroot
+                cur = cur + 1
+                continue
+            }
+        }
+        if tok_kind[cur] == TK_LPAREN and (cur == 0 or tok_line[cur] == tok_line[cur - 1]) {
+            let call_tok = cur
+            // Special form: `t.kick(expr)` — defer evaluation of `expr` into a worker thread!
+            if nodes[root].kind == SHE_FIELD and tok_kind[nodes[root].tok] == TK_KICK {
+                let rp = sh_find_matching_kind(tok_kind, cur)
+                if rp < 0 { return sh_expr_err(cur, "expected `)` after kick(...)") }
+                let kroot = len(nodes)
+                nodes = append(nodes, ShExpr { kind: SHE_KICK_CALL, tok: call_tok, a: nodes[root].a, b: cur + 1, c: rp })
+                root = kroot
+                cur = rp + 1
+                continue
+            }
+            cur = cur + 1
+            let mut call_args: []int = []
+            while cur < ntok and tok_kind[cur] != TK_RPAREN {
+                let arg = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+                if not arg.ok { return arg }
+                nodes = sh_clone_exprs(arg.nodes)
+                args = sh_clone_ints(arg.args)
+                ftoks = sh_clone_ints(arg.field_toks)
+                call_args = append(call_args, arg.root)
+                cur = arg.next
+                if cur < ntok and tok_kind[cur] == TK_COMMA { cur = cur + 1; continue }
+                break
+            }
+            if cur >= ntok or tok_kind[cur] != TK_RPAREN {
+                return sh_expr_err(cur, "expected `)` after call arguments")
+            }
+            let astart = len(args)
+            let mut k = 0
+            while k < len(call_args) {
+                args = append(args, call_args[k])
+                ftoks = append(ftoks, -1)
+                k = k + 1
+            }
+            let croot = len(nodes)
+            nodes = append(nodes, ShExpr { kind: SHE_CALL, tok: call_tok, a: root, b: astart, c: len(call_args) })
+            root = croot
+            cur = cur + 1
+            continue
+        }
+        if tok_kind[cur] == TK_LBRACKET and (cur == 0 or tok_line[cur] == tok_line[cur - 1]) {
+            let btok = cur
+            cur = cur + 1
+            let mut lo_root = -1
+            if cur < ntok and tok_kind[cur] != TK_COLON and tok_kind[cur] != TK_RBRACKET {
+                let lo = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+                if not lo.ok { return lo }
+                nodes = sh_clone_exprs(lo.nodes)
+                args = sh_clone_ints(lo.args)
+                ftoks = sh_clone_ints(lo.field_toks)
+                lo_root = lo.root
+                cur = lo.next
+            }
+            if cur < ntok and tok_kind[cur] == TK_COLON {
+                cur = cur + 1
+                let mut hi_root = -1
+                if cur < ntok and tok_kind[cur] != TK_RBRACKET {
+                    let hi = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+                    if not hi.ok { return hi }
+                    nodes = sh_clone_exprs(hi.nodes)
+                    args = sh_clone_ints(hi.args)
+                    ftoks = sh_clone_ints(hi.field_toks)
+                    hi_root = hi.root
+                    cur = hi.next
+                }
+                if cur < ntok and tok_kind[cur] == TK_COLON {
+                    // Optional 3-index slice cap `a[lo:hi:max]` — parse and accept `max`
+                    cur = cur + 1
+                    if cur < ntok and tok_kind[cur] != TK_RBRACKET {
+                        let mx = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+                        if not mx.ok { return mx }
+                        nodes = sh_clone_exprs(mx.nodes)
+                        args = sh_clone_ints(mx.args)
+                        ftoks = sh_clone_ints(mx.field_toks)
+                        cur = mx.next
+                    }
+                }
+                if cur >= ntok or tok_kind[cur] != TK_RBRACKET {
+                    return sh_expr_err(cur, "expected `]` after slice expression")
+                }
+                let sroot = len(nodes)
+                nodes = append(nodes, ShExpr { kind: SHE_SLICE, tok: btok, a: root, b: lo_root, c: hi_root })
+                root = sroot
+                cur = cur + 1
+                continue
+            }
+            if lo_root < 0 or cur >= ntok or tok_kind[cur] != TK_RBRACKET {
+                return sh_expr_err(cur, "expected `]` after index expression")
+            }
+            let iroot = len(nodes)
+            nodes = append(nodes, ShExpr { kind: SHE_INDEX, tok: btok, a: root, b: lo_root, c: -1 })
+            root = iroot
+            cur = cur + 1
+            continue
+        }
+        if tok_kind[cur] == TK_DOT {
+            if cur + 1 < ntok and tok_kind[cur + 1] == TK_INT {
+                let troot = len(nodes)
+                nodes = append(nodes, ShExpr { kind: SHE_TUPLE_IDX, tok: cur + 1, a: root, b: -1, c: -1 })
+                root = troot
+                cur = cur + 2
+                continue
+            }
+            if cur + 1 >= ntok or (tok_kind[cur + 1] != TK_IDENT and tok_kind[cur + 1] != TK_KICK and tok_kind[cur + 1] != TK_JOIN) {
+                return sh_expr_err(cur + 1, "expected field name after `.`")
+            }
+            let froot = len(nodes)
+            nodes = append(nodes, ShExpr { kind: SHE_FIELD, tok: cur + 1, a: root, b: -1, c: -1 })
+            root = froot
+            cur = cur + 2
+            continue
+        }
+        if tok_kind[cur] == TK_QUESTION {
+            let qroot = len(nodes)
+            nodes = append(nodes, ShExpr { kind: SHE_TRY, tok: cur, a: root, b: -1, c: -1 })
+            root = qroot
+            cur = cur + 1
+            continue
+        }
+        break
+    }
+
+    while cur < ntok {
+        let prec = sh_bin_prec(tok_kind[cur])
+        if prec < min_prec { break }
+        if cur > 0 and tok_kind[cur] == TK_MINUS and tok_line[cur] > tok_line[cur - 1] {
+            break
+        }
+        let op_tok = cur
+        let rhs = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur + 1, structs, enums, ifaces, allow_struct_lit, prec + 1, nodes, args, ftoks)
+        if not rhs.ok { return rhs }
+        nodes = sh_clone_exprs(rhs.nodes)
+        args = sh_clone_ints(rhs.args)
+        ftoks = sh_clone_ints(rhs.field_toks)
+        let broot = len(nodes)
+        nodes = append(nodes, ShExpr { kind: SHE_BINARY, tok: op_tok, a: root, b: rhs.root, c: -1 })
+        root = broot
+        cur = rhs.next
+    }
+    return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: cur, ok: true, error: "" }
+}
+
+fn sh_parse_expr(source: string, tok_kind: []int, tok_start: []int, tok_end: []int, tok_line: []int, pos: int, structs: []ShStructDef, enums: []ShEnumDef, ifaces: []ShIfaceDef, allow_struct_lit: bool) -> ShExprParse {
+    return sh_parse_expr_rec(
+        source, tok_kind, tok_start, tok_end, tok_line, pos, structs, enums, ifaces, allow_struct_lit, 0,
+        make([]ShExpr, 0, 16), make([]int, 0, 8), make([]int, 0, 8)
+    )
+}
+
+fn sh_eval_const_node(source: string, tok_kind: []int, tok_start: []int, tok_end: []int, nodes: []ShExpr, root: int, consts: []ShConstDef) -> []int {
+    let n = nodes[root]
+    if n.kind == SHE_INT {
+        return [1, sh_parse_int_lit(source[tok_start[n.tok]:tok_end[n.tok]])]
+    }
+    if n.kind == SHE_BOOL {
+        let v = if tok_kind[n.tok] == TK_TRUE { 1 } else { 0 }
+        return [1, v]
+    }
+    if n.kind == SHE_IDENT {
+        let ci = sh_find_const(consts, source[tok_start[n.tok]:tok_end[n.tok]])
+        if ci >= 0 { return [1, consts[ci].int_val] }
+        return [0, 0]
+    }
+    if n.kind == SHE_UNARY {
+        let sub = sh_eval_const_node(source, tok_kind, tok_start, tok_end, nodes, n.a, consts)
+        if sub[0] == 0 { return [0, 0] }
+        let op = tok_kind[n.tok]
+        if op == TK_MINUS { return [1, -sub[1]] }
+        if op == TK_CARET { return [1, ^sub[1]] }
+        return [0, 0]
+    }
+    if n.kind == SHE_BINARY {
+        let l = sh_eval_const_node(source, tok_kind, tok_start, tok_end, nodes, n.a, consts)
+        let r = sh_eval_const_node(source, tok_kind, tok_start, tok_end, nodes, n.b, consts)
+        if l[0] == 0 or r[0] == 0 { return [0, 0] }
+        let op = tok_kind[n.tok]
+        if op == TK_PLUS { return [1, l[1] + r[1]] }
+        if op == TK_MINUS { return [1, l[1] - r[1]] }
+        if op == TK_STAR { return [1, l[1] * r[1]] }
+        if op == TK_SLASH { return [1, l[1] / r[1]] }
+        if op == TK_PERCENT { return [1, l[1] % r[1]] }
+        if op == TK_PIPE { return [1, l[1] | r[1]] }
+        if op == TK_AMP { return [1, l[1] & r[1]] }
+        if op == TK_CARET { return [1, l[1] ^ r[1]] }
+        if op == TK_SHL { return [1, l[1] << r[1]] }
+        if op == TK_SHR { return [1, l[1] >> r[1]] }
+        return [0, 0]
+    }
+    return [0, 0]
+}

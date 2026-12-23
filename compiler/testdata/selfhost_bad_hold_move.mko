@@ -1,0 +1,7 @@
+// Negative self-hosted compiler fixture: must reject use-after-move of `hold`.
+fn main() {
+    hold let x = "secret"
+    hold let y = x
+    print(y)
+    print(x)
+}

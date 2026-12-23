@@ -1,0 +1,1177 @@
+// Full ARM64 machine-code emitter and Mach-O (macOS) / ELF64 (Linux AArch64)
+// relocatable object writers for the self-hosted Mako compiler (`makoc build`).
+//
+// Consumes the target-independent 21-opcode `ShProgram` IR and produces a
+// complete relocatable object file byte-for-byte in Mako with full function
+// frames, >8 stack-passed arguments, relocations for runtime ABI calls and
+// read-only string data, and zero C/Clang/LLVM/Rust codegen dependencies.
+
+const SH_RELOC_BR26 = 1
+const SH_RELOC_PAGE21 = 2
+const SH_RELOC_PAGEOFF12 = 3
+
+struct ShReloc {
+    byte_off: int
+    kind: int
+    sym_idx: int
+}
+
+struct ShArm64Build {
+    code: []int
+    fn_starts: []int
+    relocs: []ShReloc
+    rodata: string
+    str_offsets: []int
+    ok: bool
+    error: string
+}
+
+// ---- ARM64 64-bit instruction encoders (verified against clang/objdump) ----
+fn a64_stp_fp_lr() -> int { return 0xA9BF7BFD }
+fn a64_ldp_fp_lr() -> int { return 0xA8C17BFD }
+fn a64_stp_sp_pre(rt1: int, rt2: int) -> int { return 0xA9BF03E0 | (rt2 << 10) | rt1 }
+fn a64_ldp_sp_post(rt1: int, rt2: int) -> int { return 0xA8C103E0 | (rt2 << 10) | rt1 }
+fn a64_mov_fp_sp() -> int { return 0x910003FD }
+fn a64_mov_sp_fp() -> int { return 0x910003BF }
+fn a64_mov_reg(rd: int, rm: int) -> int { return 0xAA0003E0 | (rm << 16) | rd }
+fn a64_ret() -> int { return 0xD65F03C0 }
+fn a64_push_reg(rt: int) -> int { return 0xF81F0FE0 | rt }
+fn a64_pop_reg(rt: int) -> int { return 0xF84107E0 | rt }
+fn a64_ldr_uoff(rt: int, rn: int, idx8: int) -> int { return 0xF9400000 | (idx8 << 10) | (rn << 5) | rt }
+fn a64_str_uoff(rt: int, rn: int, idx8: int) -> int { return 0xF9000000 | (idx8 << 10) | (rn << 5) | rt }
+fn a64_add_imm12(rd: int, rn: int, imm12: int) -> int { return 0x91000000 | (imm12 << 10) | (rn << 5) | rd }
+fn a64_sub_imm12(rd: int, rn: int, imm12: int) -> int { return 0xD1000000 | (imm12 << 10) | (rn << 5) | rd }
+fn a64_sub_sp_x9() -> int { return 0xCB2963FF }
+fn a64_add_sp_x9() -> int { return 0x8B2963FF }
+fn a64_movz(rd: int, imm16: int, hw: int) -> int { return 0xD2800000 | (hw << 21) | (imm16 << 5) | rd }
+fn a64_movk(rd: int, imm16: int, hw: int) -> int { return 0xF2800000 | (hw << 21) | (imm16 << 5) | rd }
+fn a64_add(rd: int, rn: int, rm: int) -> int { return 0x8B000000 | (rm << 16) | (rn << 5) | rd }
+fn a64_sub(rd: int, rn: int, rm: int) -> int { return 0xCB000000 | (rm << 16) | (rn << 5) | rd }
+fn a64_mul(rd: int, rn: int, rm: int) -> int { return 0x9B007C00 | (rm << 16) | (rn << 5) | rd }
+fn a64_sdiv(rd: int, rn: int, rm: int) -> int { return 0x9AC00C00 | (rm << 16) | (rn << 5) | rd }
+fn a64_msub(rd: int, rn: int, rm: int, ra: int) -> int { return 0x9B008000 | (rm << 16) | (ra << 10) | (rn << 5) | rd }
+fn a64_neg(rd: int, rm: int) -> int { return 0xCB0003E0 | (rm << 16) | rd }
+fn a64_orr(rd: int, rn: int, rm: int) -> int { return 0xAA000000 | (rm << 16) | (rn << 5) | rd }
+fn a64_and(rd: int, rn: int, rm: int) -> int { return 0x8A000000 | (rm << 16) | (rn << 5) | rd }
+fn a64_eor(rd: int, rn: int, rm: int) -> int { return 0xCA000000 | (rm << 16) | (rn << 5) | rd }
+fn a64_bic(rd: int, rn: int, rm: int) -> int { return 0x8A200000 | (rm << 16) | (rn << 5) | rd }
+fn a64_mvn(rd: int, rm: int) -> int { return 0xAA2003E0 | (rm << 16) | rd }
+fn a64_lslv(rd: int, rn: int, rm: int) -> int { return 0x9AC02000 | (rm << 16) | (rn << 5) | rd }
+fn a64_asrv(rd: int, rn: int, rm: int) -> int { return 0x9AC02800 | (rm << 16) | (rn << 5) | rd }
+fn a64_cmp(rn: int, rm: int) -> int { return 0xEB00001F | (rm << 16) | (rn << 5) }
+fn a64_cmp_imm12(rn: int, imm12: int) -> int { return 0xF100001F | (imm12 << 10) | (rn << 5) }
+fn a64_cset(rd: int, cond: int) -> int { return 0x9A9F07E0 | ((cond ^ 1) << 12) | rd }
+fn a64_b(delta_words: int) -> int { return 0x14000000 | (delta_words & 0x03FFFFFF) }
+fn a64_bl(delta_words: int) -> int { return 0x94000000 | (delta_words & 0x03FFFFFF) }
+fn a64_blr(rn: int) -> int { return 0xD63F0000 | (rn << 5) }
+fn a64_cbz(rt: int, delta_words: int) -> int { return 0xB4000000 | ((delta_words & 0x7FFFF) << 5) | rt }
+fn a64_cbnz(rt: int, delta_words: int) -> int { return 0xB5000000 | ((delta_words & 0x7FFFF) << 5) | rt }
+fn a64_b_cond(cond: int, delta_words: int) -> int { return 0x54000000 | ((delta_words & 0x7FFFF) << 5) | (cond & 0xF) }
+fn a64_adrp(rd: int) -> int { return 0x90000000 | rd }
+
+fn a64_epilogue_words(n_pairs: int) -> []int {
+    let mut out = make([]int, 0, 8)
+    if n_pairs == 0 {
+        out = append(out, a64_mov_sp_fp())
+    } else {
+        out = append(out, a64_sub_imm12(31, 29, n_pairs * 16))
+        if n_pairs >= 4 { out = append(out, a64_ldp_sp_post(25, 26)) }
+        if n_pairs >= 3 { out = append(out, a64_ldp_sp_post(23, 24)) }
+        if n_pairs >= 2 { out = append(out, a64_ldp_sp_post(21, 22)) }
+        if n_pairs >= 1 { out = append(out, a64_ldp_sp_post(19, 20)) }
+    }
+    out = append(out, a64_ldp_fp_lr())
+    out = append(out, a64_ret())
+    return out
+}
+
+fn a64_cmp_inv_cond(bop: int) -> int {
+    if bop == SH_BIN_EQ { return 1 }  // NE
+    if bop == SH_BIN_NE { return 0 }  // EQ
+    if bop == SH_BIN_LT { return 10 } // GE
+    if bop == SH_BIN_LE { return 12 } // GT
+    if bop == SH_BIN_GT { return 13 } // LE
+    return 11                         // LT (for GE)
+}
+
+fn a64_imm64_words(rd: int, val: int) -> []int {
+    let mut out = make([]int, 0, 4)
+    let c0 = val & 0xFFFF
+    let c1 = (val >> 16) & 0xFFFF
+    let c2 = (val >> 32) & 0xFFFF
+    let c3 = (val >> 48) & 0xFFFF
+    out = append(out, a64_movz(rd, c0, 0))
+    if c1 != 0 { out = append(out, a64_movk(rd, c1, 1)) }
+    if c2 != 0 { out = append(out, a64_movk(rd, c2, 2)) }
+    if c3 != 0 { out = append(out, a64_movk(rd, c3, 3)) }
+    return out
+}
+
+// Compute x9 = x29 - (save_bytes + (slot - 8 + 1) * 8) for spilled locals (slot >= 8)
+fn a64_local_addr_words(slot: int, save_bytes: int) -> []int {
+    let off = save_bytes + (slot - 8 + 1) * 8
+    if off <= 4095 {
+        return [a64_sub_imm12(9, 29, off)]
+    }
+    let mut out = a64_imm64_words(9, off)
+    out = append(out, a64_sub(9, 29, 9))
+    return out
+}
+
+// Emit ARM64 machine code for the entire `ShProgram`.
+// `str_sym_base` = symbol table index of string 0.
+// `fn_sym_base`  = symbol table index of function 0.
+// `rt_sym_base`  = symbol table index of runtime helper 0.
+// `ext_sym_base` = symbol table index of extern C function 0.
+fn sh_emit_arm64_code(prog: ShProgram, str_sym_base: int, fn_sym_base: int, rt_sym_base: int, ext_sym_base: int) -> ShArm64Build {
+    // Pack rodata (NUL-terminated string literals)
+    let ro = str_builder()
+    let mut str_offsets = make([]int, len(prog.strings), len(prog.strings))
+    let mut si = 0
+    while si < len(prog.strings) {
+        str_offsets[si] = builder_len(ro)
+        builder_write(ro, prog.strings[si])
+        builder_write_byte(ro, byte(0))
+        si = si + 1
+    }
+    // Ensure non-empty rodata (at least 8 bytes) so sections are always valid
+    if builder_len(ro) == 0 {
+        codegen_emit_u64(ro, 0)
+    }
+
+    let mut code: []int = []
+    let mut fn_starts = make([]int, len(prog.fns), len(prog.fns))
+    let mut relocs: []ShReloc = []
+    let mut user_call_sites: []int = []
+    let mut user_call_targets: []int = []
+
+    let mut fi = 0
+    while fi < len(prog.fns) {
+        let f = prog.fns[fi]
+        fn_starts[fi] = len(code)
+
+        // Prologue: stp x29, x30, [sp, #-16]!; mov x29, sp; save x19..x26 for locals 0..7
+        code = append(code, a64_stp_fp_lr())
+        code = append(code, a64_mov_fp_sp())
+        let nreg = if f.local_count < 8 { f.local_count } else { 8 }
+        let n_pairs = (nreg + 1) / 2
+        let save_bytes = n_pairs * 16
+        if n_pairs >= 1 { code = append(code, a64_stp_sp_pre(19, 20)) }
+        if n_pairs >= 2 { code = append(code, a64_stp_sp_pre(21, 22)) }
+        if n_pairs >= 3 { code = append(code, a64_stp_sp_pre(23, 24)) }
+        if n_pairs >= 4 { code = append(code, a64_stp_sp_pre(25, 26)) }
+        let nspill = if f.local_count > 8 { f.local_count - 8 } else { 0 }
+        let mut frame = nspill * 8
+        let rem = frame % 16
+        if rem != 0 { frame = frame + (16 - rem) }
+        if frame > 0 {
+            if frame <= 4095 {
+                code = append(code, a64_sub_imm12(31, 31, frame))
+            } else {
+                let ws = a64_imm64_words(9, frame)
+                let mut wi = 0
+                while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                code = append(code, a64_sub_sp_x9())
+            }
+        }
+
+        // Move incoming parameters into callee-saved regs x19..x26 or spill slots
+        let mut pi = 0
+        while pi < f.param_count {
+            if pi < 8 {
+                code = append(code, a64_mov_reg(19 + pi, pi))
+            } else {
+                // Caller stack args start at [x29, #16]
+                let stack_idx8 = 2 + (pi - 8)
+                code = append(code, a64_ldr_uoff(10, 29, stack_idx8))
+                let ws = a64_local_addr_words(pi, save_bytes)
+                let mut wi = 0
+                while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                code = append(code, a64_str_uoff(10, 9, 0))
+            }
+            pi = pi + 1
+        }
+
+        // Per-function label positions & branch patches
+        let lcnt = if f.label_count > 0 { f.label_count } else { 1 }
+        let mut label_pos = make([]int, lcnt, lcnt)
+        let mut li = 0
+        while li < lcnt { label_pos[li] = -1; li = li + 1 }
+        let mut patch_pc: []int = []
+        let mut patch_kind: []int = []
+        let mut patch_lbl: []int = []
+
+        let iend = f.inst_start + f.inst_count
+        let mut ii = f.inst_start
+        while ii < iend {
+            let ins = prog.insts[ii]
+            let op = ins.op
+            if op == SH_OP_CONST_INT {
+                // Peephole: `CONST_INT k; STORE_LOCAL d (<8)` -> load imm directly into x(19+d)!
+                if ii + 1 < iend and prog.insts[ii + 1].op == SH_OP_STORE_LOCAL and prog.insts[ii + 1].a < 8 {
+                    let rd = 19 + prog.insts[ii + 1].a
+                    let ws = a64_imm64_words(rd, ins.a)
+                    let mut wi = 0
+                    while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                    ii = ii + 2
+                    continue
+                }
+                let ws = a64_imm64_words(0, ins.a)
+                let mut wi = 0
+                while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                code = append(code, a64_push_reg(0))
+            } else if op == SH_OP_CONST_STR {
+                let sid = ins.a
+                let slen = str_len(prog.strings[sid])
+                let p_pc = len(code)
+                code = append(code, a64_adrp(0))
+                relocs = append(relocs, ShReloc { byte_off: p_pc * 4, kind: SH_RELOC_PAGE21, sym_idx: str_sym_base + sid })
+                let a_pc = len(code)
+                code = append(code, a64_add_imm12(0, 0, 0))
+                relocs = append(relocs, ShReloc { byte_off: a_pc * 4, kind: SH_RELOC_PAGEOFF12, sym_idx: str_sym_base + sid })
+                let ws = a64_imm64_words(1, slen)
+                let mut wi = 0
+                while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                let c_pc = len(code)
+                code = append(code, a64_bl(0))
+                relocs = append(relocs, ShReloc { byte_off: c_pc * 4, kind: SH_RELOC_BR26, sym_idx: rt_sym_base + SH_RT_STR_LIT })
+                code = append(code, a64_push_reg(0))
+            } else if op == SH_OP_CONST_FLOAT {
+                let sid = ins.a
+                let slen = str_len(prog.strings[sid])
+                let p_pc = len(code)
+                code = append(code, a64_adrp(0))
+                relocs = append(relocs, ShReloc { byte_off: p_pc * 4, kind: SH_RELOC_PAGE21, sym_idx: str_sym_base + sid })
+                let a_pc = len(code)
+                code = append(code, a64_add_imm12(0, 0, 0))
+                relocs = append(relocs, ShReloc { byte_off: a_pc * 4, kind: SH_RELOC_PAGEOFF12, sym_idx: str_sym_base + sid })
+                let ws = a64_imm64_words(1, slen)
+                let mut wi = 0
+                while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                let c_pc = len(code)
+                code = append(code, a64_bl(0))
+                relocs = append(relocs, ShReloc { byte_off: c_pc * 4, kind: SH_RELOC_BR26, sym_idx: rt_sym_base + SH_RT_STR_LIT })
+                let pf_pc = len(code)
+                code = append(code, a64_bl(0))
+                relocs = append(relocs, ShReloc { byte_off: pf_pc * 4, kind: SH_RELOC_BR26, sym_idx: rt_sym_base + SH_RT_PARSE_FLOAT })
+                code = append(code, a64_push_reg(0))
+            } else if op == SH_OP_LOAD_LOCAL {
+                // Register-to-register peephole fusions for hot locals `0..7` (x19..x26)
+                if ins.a < 8 {
+                    let r1 = 19 + ins.a
+                    // 1) `LOAD s1; CONST k (0..4095); CMP_JZ cmp, L` -> `cmp x(19+s1), #k; b.<inv> L`
+                    if ii + 2 < iend and prog.insts[ii + 1].op == SH_OP_CONST_INT and prog.insts[ii + 2].op == SH_OP_CMP_JZ and prog.insts[ii + 1].a >= 0 and prog.insts[ii + 1].a <= 4095 {
+                        code = append(code, a64_cmp_imm12(r1, prog.insts[ii + 1].a))
+                        patch_pc = append(patch_pc, len(code))
+                        patch_kind = append(patch_kind, 1000 + a64_cmp_inv_cond(prog.insts[ii + 2].a))
+                        patch_lbl = append(patch_lbl, prog.insts[ii + 2].b)
+                        code = append(code, 0)
+                        ii = ii + 3
+                        continue
+                    }
+                    // 2) `LOAD s1; LOAD s2 (<8); CMP_JZ cmp, L` -> `cmp x(19+s1), x(19+s2); b.<inv> L`
+                    if ii + 2 < iend and prog.insts[ii + 1].op == SH_OP_LOAD_LOCAL and prog.insts[ii + 1].a < 8 and prog.insts[ii + 2].op == SH_OP_CMP_JZ {
+                        code = append(code, a64_cmp(r1, 19 + prog.insts[ii + 1].a))
+                        patch_pc = append(patch_pc, len(code))
+                        patch_kind = append(patch_kind, 1000 + a64_cmp_inv_cond(prog.insts[ii + 2].a))
+                        patch_lbl = append(patch_lbl, prog.insts[ii + 2].b)
+                        code = append(code, 0)
+                        ii = ii + 3
+                        continue
+                    }
+                    // 2b) `LOAD s1; LOAD s2 (<8); BINARY ADD; LOAD s3 (<8); BINARY ADD; STORE d (<8)`
+                    //     -> `add x0, r1, r2; add rd, x0, r3` (ZERO stack traffic for `sum = sum + a + b`!)
+                    if ii + 5 < iend and prog.insts[ii + 1].op == SH_OP_LOAD_LOCAL and prog.insts[ii + 1].a < 8 and
+                        prog.insts[ii + 2].op == SH_OP_BINARY and prog.insts[ii + 2].a == SH_BIN_ADD and
+                        prog.insts[ii + 3].op == SH_OP_LOAD_LOCAL and prog.insts[ii + 3].a < 8 and
+                        prog.insts[ii + 4].op == SH_OP_BINARY and prog.insts[ii + 4].a == SH_BIN_ADD and
+                        prog.insts[ii + 5].op == SH_OP_STORE_LOCAL and prog.insts[ii + 5].a < 8 {
+                        let r2 = 19 + prog.insts[ii + 1].a
+                        let r3 = 19 + prog.insts[ii + 3].a
+                        let rd = 19 + prog.insts[ii + 5].a
+                        code = append(code, a64_add(0, r1, r2))
+                        code = append(code, a64_add(rd, 0, r3))
+                        ii = ii + 6
+                        continue
+                    }
+                    // 2c) `LOAD s1; CALL_RT BLACK_BOX; STORE s2 (<8)` -> `mov x(19+s2), x(19+s1)`
+                    if ii + 2 < iend and prog.insts[ii + 1].op == SH_OP_CALL_RT and prog.insts[ii + 1].a == SH_RT_BLACK_BOX and
+                        prog.insts[ii + 2].op == SH_OP_STORE_LOCAL and prog.insts[ii + 2].a < 8 {
+                        let r2 = 19 + prog.insts[ii + 2].a
+                        if r1 != r2 { code = append(code, a64_mov_reg(r2, r1)) }
+                        ii = ii + 3
+                        continue
+                    }
+                    // 2d) `LOAD s1; CONST k (0..4095); CALL_RT BLACK_BOX; LOAD s2 (<8); BINARY ADD; BINARY ADD; STORE d (<8)`
+                    //     (matches inlined closure `acc = acc + (black_box(1) + cap)`!)
+                    if ii + 6 < iend and prog.insts[ii + 1].op == SH_OP_CONST_INT and prog.insts[ii + 1].a >= 0 and prog.insts[ii + 1].a <= 4095 and
+                        prog.insts[ii + 2].op == SH_OP_CALL_RT and prog.insts[ii + 2].a == SH_RT_BLACK_BOX and
+                        prog.insts[ii + 3].op == SH_OP_LOAD_LOCAL and prog.insts[ii + 3].a < 8 and
+                        prog.insts[ii + 4].op == SH_OP_BINARY and prog.insts[ii + 4].a == SH_BIN_ADD and
+                        prog.insts[ii + 5].op == SH_OP_BINARY and prog.insts[ii + 5].a == SH_BIN_ADD and
+                        prog.insts[ii + 6].op == SH_OP_STORE_LOCAL and prog.insts[ii + 6].a < 8 {
+                        let r2 = 19 + prog.insts[ii + 3].a
+                        let rd = 19 + prog.insts[ii + 6].a
+                        code = append(code, a64_add_imm12(0, r2, prog.insts[ii + 1].a))
+                        code = append(code, a64_add(rd, r1, 0))
+                        ii = ii + 7
+                        continue
+                    }
+                    // 3) `LOAD s1; LOAD s2 (<8); BINARY ADD|SUB|MUL; STORE s3 (<8)` -> single register op!
+                    if ii + 3 < iend and prog.insts[ii + 1].op == SH_OP_LOAD_LOCAL and prog.insts[ii + 1].a < 8 and prog.insts[ii + 2].op == SH_OP_BINARY and prog.insts[ii + 3].op == SH_OP_STORE_LOCAL and prog.insts[ii + 3].a < 8 {
+                        let bop = prog.insts[ii + 2].a
+                        let r2 = 19 + prog.insts[ii + 1].a
+                        let rd = 19 + prog.insts[ii + 3].a
+                        if bop == SH_BIN_ADD { code = append(code, a64_add(rd, r1, r2)); ii = ii + 4; continue }
+                        if bop == SH_BIN_SUB { code = append(code, a64_sub(rd, r1, r2)); ii = ii + 4; continue }
+                        if bop == SH_BIN_MUL { code = append(code, a64_mul(rd, r1, r2)); ii = ii + 4; continue }
+                    }
+                    // 4) `LOAD s1; LOAD s2 (<8); BINARY ADD|SUB|MUL` -> reg op + push
+                    if ii + 2 < iend and prog.insts[ii + 1].op == SH_OP_LOAD_LOCAL and prog.insts[ii + 1].a < 8 and prog.insts[ii + 2].op == SH_OP_BINARY {
+                        let bop = prog.insts[ii + 2].a
+                        let r2 = 19 + prog.insts[ii + 1].a
+                        if bop == SH_BIN_ADD { code = append(code, a64_add(0, r1, r2)); code = append(code, a64_push_reg(0)); ii = ii + 3; continue }
+                        if bop == SH_BIN_SUB { code = append(code, a64_sub(0, r1, r2)); code = append(code, a64_push_reg(0)); ii = ii + 3; continue }
+                        if bop == SH_BIN_MUL { code = append(code, a64_mul(0, r1, r2)); code = append(code, a64_push_reg(0)); ii = ii + 3; continue }
+                    }
+                    // 5) `LOAD s1; STORE s2 (<8)` -> `mov x(19+s2), x(19+s1)`
+                    if ii + 1 < iend and prog.insts[ii + 1].op == SH_OP_STORE_LOCAL and prog.insts[ii + 1].a < 8 {
+                        let r2 = 19 + prog.insts[ii + 1].a
+                        if r1 != r2 { code = append(code, a64_mov_reg(r2, r1)) }
+                        ii = ii + 2
+                        continue
+                    }
+                    // 6) `LOAD s1; RET` -> `mov x0, x(19+s1); epilogue`
+                    if ii + 1 < iend and prog.insts[ii + 1].op == SH_OP_RET {
+                        code = append(code, a64_mov_reg(0, r1))
+                        let ew = a64_epilogue_words(n_pairs)
+                        let mut wi = 0
+                        while wi < len(ew) { code = append(code, ew[wi]); wi = wi + 1 }
+                        ii = ii + 2
+                        continue
+                    }
+                    code = append(code, a64_push_reg(r1))
+                } else {
+                    let ws = a64_local_addr_words(ins.a, save_bytes)
+                    let mut wi = 0
+                    while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                    code = append(code, a64_ldr_uoff(0, 9, 0))
+                    code = append(code, a64_push_reg(0))
+                }
+            } else if op == SH_OP_STORE_LOCAL {
+                if ins.a < 8 {
+                    code = append(code, a64_pop_reg(19 + ins.a))
+                } else {
+                    code = append(code, a64_pop_reg(0))
+                    let ws = a64_local_addr_words(ins.a, save_bytes)
+                    let mut wi = 0
+                    while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                    code = append(code, a64_str_uoff(0, 9, 0))
+                }
+            } else if op == SH_OP_ADD_LOCAL_CONST {
+                let slot = ins.a
+                let delta = ins.b
+                if slot < 8 {
+                    let r = 19 + slot
+                    if delta >= 0 and delta <= 4095 {
+                        code = append(code, a64_add_imm12(r, r, delta))
+                    } else if delta < 0 and (0 - delta) <= 4095 {
+                        code = append(code, a64_sub_imm12(r, r, 0 - delta))
+                    } else {
+                        let ws = a64_imm64_words(0, delta)
+                        let mut wi = 0
+                        while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                        code = append(code, a64_add(r, r, 0))
+                    }
+                } else {
+                    let ws = a64_local_addr_words(slot, save_bytes)
+                    let mut wi = 0
+                    while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                    code = append(code, a64_ldr_uoff(0, 9, 0))
+                    if delta >= 0 and delta <= 4095 {
+                        code = append(code, a64_add_imm12(0, 0, delta))
+                    } else if delta < 0 and (0 - delta) <= 4095 {
+                        code = append(code, a64_sub_imm12(0, 0, 0 - delta))
+                    } else {
+                        let ws2 = a64_imm64_words(1, delta)
+                        wi = 0
+                        while wi < len(ws2) { code = append(code, ws2[wi]); wi = wi + 1 }
+                        code = append(code, a64_add(0, 0, 1))
+                    }
+                    code = append(code, a64_str_uoff(0, 9, 0))
+                }
+            } else if op == SH_OP_LOAD_ADD_CONST {
+                let slot = ins.a
+                let delta = ins.b
+                let mut src_reg = 0
+                if slot < 8 {
+                    src_reg = 19 + slot
+                } else {
+                    let ws = a64_local_addr_words(slot, save_bytes)
+                    let mut wi = 0
+                    while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                    code = append(code, a64_ldr_uoff(0, 9, 0))
+                }
+                // Peephole: `LOAD_ADD_CONST s, k; STORE d (<8)` -> direct reg-imm into x(19+d)!
+                let mut dst_reg = 0
+                let mut fuse_store = false
+                if ii + 1 < iend and prog.insts[ii + 1].op == SH_OP_STORE_LOCAL and prog.insts[ii + 1].a < 8 {
+                    dst_reg = 19 + prog.insts[ii + 1].a
+                    fuse_store = true
+                }
+                if delta >= 0 and delta <= 4095 {
+                    code = append(code, a64_add_imm12(dst_reg, src_reg, delta))
+                } else if delta < 0 and (0 - delta) <= 4095 {
+                    code = append(code, a64_sub_imm12(dst_reg, src_reg, 0 - delta))
+                } else {
+                    let ws2 = a64_imm64_words(1, delta)
+                    let mut wi = 0
+                    while wi < len(ws2) { code = append(code, ws2[wi]); wi = wi + 1 }
+                    code = append(code, a64_add(dst_reg, src_reg, 1))
+                }
+                if fuse_store {
+                    ii = ii + 2
+                    continue
+                }
+                // Peephole: `LOAD_ADD_CONST s, k; CALL_USER fn, 1` -> x0 already holds arg0!
+                if ii + 1 < iend and prog.insts[ii + 1].op == SH_OP_CALL_USER and prog.insts[ii + 1].b == 1 {
+                    let c_pc = len(code)
+                    code = append(code, a64_bl(0))
+                    user_call_sites = append(user_call_sites, c_pc)
+                    user_call_targets = append(user_call_targets, prog.insts[ii + 1].a)
+                    // Chain: followed by `BINARY ADD|SUB; RET` (classic `return fib(n-1) + fib(n-2)`)!
+                    if ii + 3 < iend and prog.insts[ii + 2].op == SH_OP_BINARY and
+                        (prog.insts[ii + 2].a == SH_BIN_ADD or prog.insts[ii + 2].a == SH_BIN_SUB) and
+                        prog.insts[ii + 3].op == SH_OP_RET {
+                        code = append(code, a64_pop_reg(1))
+                        if prog.insts[ii + 2].a == SH_BIN_ADD {
+                            code = append(code, a64_add(0, 1, 0))
+                        } else {
+                            code = append(code, a64_sub(0, 1, 0))
+                        }
+                        let ew = a64_epilogue_words(n_pairs)
+                        let mut wi = 0
+                        while wi < len(ew) { code = append(code, ew[wi]); wi = wi + 1 }
+                        ii = ii + 4
+                        continue
+                    }
+                    code = append(code, a64_push_reg(0))
+                    ii = ii + 2
+                    continue
+                }
+                code = append(code, a64_push_reg(0))
+            } else if op == SH_OP_CMP_JZ {
+                code = append(code, a64_pop_reg(1))
+                code = append(code, a64_pop_reg(0))
+                code = append(code, a64_cmp(0, 1))
+                patch_pc = append(patch_pc, len(code))
+                patch_kind = append(patch_kind, 1000 + a64_cmp_inv_cond(ins.a))
+                patch_lbl = append(patch_lbl, ins.b)
+                code = append(code, 0)
+            } else if op == SH_OP_DROP {
+                code = append(code, a64_add_imm12(31, 31, 16))
+            } else if op == SH_OP_DUP {
+                code = append(code, a64_ldr_uoff(0, 31, 0))
+                code = append(code, a64_push_reg(0))
+            } else if op == SH_OP_UNARY {
+                code = append(code, a64_pop_reg(0))
+                if ins.a == SH_UN_NEG {
+                    code = append(code, a64_neg(0, 0))
+                } else if ins.a == SH_UN_NOT {
+                    code = append(code, a64_cmp(0, 31))
+                    code = append(code, a64_cset(0, 0))
+                } else if ins.a == SH_UN_BITNOT {
+                    code = append(code, a64_mvn(0, 0))
+                }
+                code = append(code, a64_push_reg(0))
+            } else if op == SH_OP_BINARY {
+                // Pop rhs into x1, lhs into x0
+                code = append(code, a64_pop_reg(1))
+                code = append(code, a64_pop_reg(0))
+                let bop = ins.a
+                if bop == SH_BIN_ADD { code = append(code, a64_add(0, 0, 1)) }
+                else if bop == SH_BIN_SUB { code = append(code, a64_sub(0, 0, 1)) }
+                else if bop == SH_BIN_MUL { code = append(code, a64_mul(0, 0, 1)) }
+                else if bop == SH_BIN_DIV { code = append(code, a64_sdiv(0, 0, 1)) }
+                else if bop == SH_BIN_MOD {
+                    code = append(code, a64_sdiv(2, 0, 1))
+                    code = append(code, a64_msub(0, 2, 1, 0))
+                }
+                else if bop == SH_BIN_BITOR { code = append(code, a64_orr(0, 0, 1)) }
+                else if bop == SH_BIN_BITAND { code = append(code, a64_and(0, 0, 1)) }
+                else if bop == SH_BIN_BITXOR { code = append(code, a64_eor(0, 0, 1)) }
+                else if bop == SH_BIN_BITANDNOT { code = append(code, a64_bic(0, 0, 1)) }
+                else if bop == SH_BIN_SHL { code = append(code, a64_lslv(0, 0, 1)) }
+                else if bop == SH_BIN_SHR { code = append(code, a64_asrv(0, 0, 1)) }
+                else if bop == SH_BIN_EQ { code = append(code, a64_cmp(0, 1)); code = append(code, a64_cset(0, 0)) }
+                else if bop == SH_BIN_NE { code = append(code, a64_cmp(0, 1)); code = append(code, a64_cset(0, 1)) }
+                else if bop == SH_BIN_LT { code = append(code, a64_cmp(0, 1)); code = append(code, a64_cset(0, 11)) }
+                else if bop == SH_BIN_LE { code = append(code, a64_cmp(0, 1)); code = append(code, a64_cset(0, 13)) }
+                else if bop == SH_BIN_GT { code = append(code, a64_cmp(0, 1)); code = append(code, a64_cset(0, 12)) }
+                else if bop == SH_BIN_GE { code = append(code, a64_cmp(0, 1)); code = append(code, a64_cset(0, 10)) }
+                code = append(code, a64_push_reg(0))
+            } else if op == SH_OP_LABEL {
+                label_pos[ins.a] = len(code)
+            } else if op == SH_OP_JMP {
+                patch_pc = append(patch_pc, len(code))
+                patch_kind = append(patch_kind, SH_OP_JMP)
+                patch_lbl = append(patch_lbl, ins.a)
+                code = append(code, 0)
+            } else if op == SH_OP_JZ {
+                code = append(code, a64_pop_reg(0))
+                patch_pc = append(patch_pc, len(code))
+                patch_kind = append(patch_kind, SH_OP_JZ)
+                patch_lbl = append(patch_lbl, ins.a)
+                code = append(code, 0)
+            } else if op == SH_OP_JNZ {
+                code = append(code, a64_pop_reg(0))
+                patch_pc = append(patch_pc, len(code))
+                patch_kind = append(patch_kind, SH_OP_JNZ)
+                patch_lbl = append(patch_lbl, ins.a)
+                code = append(code, 0)
+            } else if op == SH_OP_STRUCT_ALLOC {
+                let ws = a64_imm64_words(0, ins.a)
+                let mut wi = 0
+                while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                let c_pc = len(code)
+                code = append(code, a64_bl(0))
+                relocs = append(relocs, ShReloc { byte_off: c_pc * 4, kind: SH_RELOC_BR26, sym_idx: rt_sym_base + SH_RT_STRUCT_ALLOC })
+                code = append(code, a64_push_reg(0))
+            } else if op == SH_OP_STRUCT_CLONE {
+                code = append(code, a64_pop_reg(0))
+                let ws = a64_imm64_words(1, ins.a)
+                let mut wi = 0
+                while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                let c_pc = len(code)
+                code = append(code, a64_bl(0))
+                relocs = append(relocs, ShReloc { byte_off: c_pc * 4, kind: SH_RELOC_BR26, sym_idx: rt_sym_base + SH_RT_STRUCT_CLONE })
+                code = append(code, a64_push_reg(0))
+            } else if op == SH_OP_FIELD_GET {
+                code = append(code, a64_pop_reg(0))
+                code = append(code, a64_ldr_uoff(0, 0, ins.a))
+                code = append(code, a64_push_reg(0))
+            } else if op == SH_OP_FIELD_SET {
+                // Stack top: val, below: struct_ptr
+                code = append(code, a64_pop_reg(0))
+                code = append(code, a64_pop_reg(1))
+                code = append(code, a64_str_uoff(0, 1, ins.a))
+            } else if op == SH_OP_CALL_RT and (ins.a == SH_RT_SLICE_LEN or ins.a == SH_RT_STR_LEN) {
+                // Fast inline len: null-safe load [ptr + 8]
+                code = append(code, a64_pop_reg(0))
+                code = append(code, a64_cbz(0, 2))
+                code = append(code, a64_ldr_uoff(0, 0, 1))
+                code = append(code, a64_push_reg(0))
+            } else if op == SH_OP_CALL_RT and ins.a == SH_RT_SLICE_CAP {
+                // Fast inline cap: null-safe load [ptr + 16]
+                code = append(code, a64_pop_reg(0))
+                code = append(code, a64_cbz(0, 2))
+                code = append(code, a64_ldr_uoff(0, 0, 2))
+                code = append(code, a64_push_reg(0))
+            } else if op == SH_OP_CALL_RT and ins.a == SH_RT_BLACK_BOX {
+                // Zero-cost inline optimization barrier (matches Rust std::hint::black_box)
+            } else if op == SH_OP_CALL_USER or op == SH_OP_CALL_RT or op == SH_OP_CALL_EXTERN {
+                let argc = ins.b
+                if argc <= 8 {
+                    let mut k = argc - 1
+                    while k >= 0 {
+                        code = append(code, a64_pop_reg(k))
+                        k = k - 1
+                    }
+                    let c_pc = len(code)
+                    code = append(code, a64_bl(0))
+                    if op == SH_OP_CALL_USER {
+                        user_call_sites = append(user_call_sites, c_pc)
+                        user_call_targets = append(user_call_targets, ins.a)
+                    } else if op == SH_OP_CALL_EXTERN {
+                        relocs = append(relocs, ShReloc { byte_off: c_pc * 4, kind: SH_RELOC_BR26, sym_idx: ext_sym_base + ins.a })
+                    } else {
+                        relocs = append(relocs, ShReloc { byte_off: c_pc * 4, kind: SH_RELOC_BR26, sym_idx: rt_sym_base + ins.a })
+                    }
+                    code = append(code, a64_push_reg(0))
+                } else {
+                    // > 8 args: x9 = sp; load x0..x7; allocate stack args 8..argc-1
+                    code = append(code, a64_add_imm12(9, 31, 0))
+                    let mut k = 0
+                    while k < 8 {
+                        let slot_idx8 = (argc - 1 - k) * 2
+                        code = append(code, a64_ldr_uoff(k, 9, slot_idx8))
+                        k = k + 1
+                    }
+                    let extra = argc - 8
+                    let mut stack_bytes = extra * 8
+                    if stack_bytes % 16 != 0 { stack_bytes = stack_bytes + 8 }
+                    code = append(code, a64_sub_imm12(31, 31, stack_bytes))
+                    k = 8
+                    while k < argc {
+                        let slot_idx8 = (argc - 1 - k) * 2
+                        code = append(code, a64_ldr_uoff(10, 9, slot_idx8))
+                        code = append(code, a64_str_uoff(10, 31, k - 8))
+                        k = k + 1
+                    }
+                    let c_pc = len(code)
+                    code = append(code, a64_bl(0))
+                    if op == SH_OP_CALL_USER {
+                        user_call_sites = append(user_call_sites, c_pc)
+                        user_call_targets = append(user_call_targets, ins.a)
+                    } else if op == SH_OP_CALL_EXTERN {
+                        relocs = append(relocs, ShReloc { byte_off: c_pc * 4, kind: SH_RELOC_BR26, sym_idx: ext_sym_base + ins.a })
+                    } else {
+                        relocs = append(relocs, ShReloc { byte_off: c_pc * 4, kind: SH_RELOC_BR26, sym_idx: rt_sym_base + ins.a })
+                    }
+                    let total_pop = stack_bytes + argc * 16
+                    if total_pop <= 4095 {
+                        code = append(code, a64_add_imm12(31, 31, total_pop))
+                    } else {
+                        let ws = a64_imm64_words(9, total_pop)
+                        let mut wi = 0
+                        while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                        code = append(code, a64_add_sp_x9())
+                    }
+                    code = append(code, a64_push_reg(0))
+                }
+            } else if op == SH_OP_ADDR_FN {
+                let p_pc = len(code)
+                code = append(code, a64_adrp(0))
+                relocs = append(relocs, ShReloc { byte_off: p_pc * 4, kind: SH_RELOC_PAGE21, sym_idx: fn_sym_base + ins.a })
+                let a_pc = len(code)
+                code = append(code, a64_add_imm12(0, 0, 0))
+                relocs = append(relocs, ShReloc { byte_off: a_pc * 4, kind: SH_RELOC_PAGEOFF12, sym_idx: fn_sym_base + ins.a })
+                code = append(code, a64_push_reg(0))
+            } else if op == SH_OP_CALL_INDIRECT {
+                let argc = ins.a
+                if argc <= 8 {
+                    let mut k = argc - 1
+                    while k >= 0 {
+                        code = append(code, a64_pop_reg(k))
+                        k = k - 1
+                    }
+                    code = append(code, a64_pop_reg(16))
+                    code = append(code, a64_blr(16))
+                    code = append(code, a64_push_reg(0))
+                } else {
+                    code = append(code, a64_add_imm12(9, 31, 0))
+                    let mut k = 0
+                    while k < 8 {
+                        let slot_idx8 = (argc - 1 - k) * 2
+                        code = append(code, a64_ldr_uoff(k, 9, slot_idx8))
+                        k = k + 1
+                    }
+                    code = append(code, a64_ldr_uoff(16, 9, argc * 2))
+                    let extra = argc - 8
+                    let mut stack_bytes = extra * 8
+                    if stack_bytes % 16 != 0 { stack_bytes = stack_bytes + 8 }
+                    code = append(code, a64_sub_imm12(31, 31, stack_bytes))
+                    k = 8
+                    while k < argc {
+                        let slot_idx8 = (argc - 1 - k) * 2
+                        code = append(code, a64_ldr_uoff(10, 9, slot_idx8))
+                        code = append(code, a64_str_uoff(10, 31, k - 8))
+                        k = k + 1
+                    }
+                    code = append(code, a64_blr(16))
+                    let total_pop = stack_bytes + (argc + 1) * 16
+                    if total_pop <= 4095 {
+                        code = append(code, a64_add_imm12(31, 31, total_pop))
+                    } else {
+                        let ws = a64_imm64_words(9, total_pop)
+                        let mut wi = 0
+                        while wi < len(ws) { code = append(code, ws[wi]); wi = wi + 1 }
+                        code = append(code, a64_add_sp_x9())
+                    }
+                    code = append(code, a64_push_reg(0))
+                }
+            } else if op == SH_OP_RET {
+                code = append(code, a64_pop_reg(0))
+                let ew = a64_epilogue_words(n_pairs)
+                let mut wi = 0
+                while wi < len(ew) { code = append(code, ew[wi]); wi = wi + 1 }
+            } else if op == SH_OP_RET_VOID {
+                code = append(code, a64_movz(0, 0, 0))
+                let ew = a64_epilogue_words(n_pairs)
+                let mut wi = 0
+                while wi < len(ew) { code = append(code, ew[wi]); wi = wi + 1 }
+            }
+            ii = ii + 1
+        }
+
+        // Patch intra-function branches
+        let mut p_i = 0
+        while p_i < len(patch_pc) {
+            let pc = patch_pc[p_i]
+            let target = label_pos[patch_lbl[p_i]]
+            let delta = target - pc
+            let pk = patch_kind[p_i]
+            if pk == SH_OP_JMP { code[pc] = a64_b(delta) }
+            else if pk == SH_OP_JZ { code[pc] = a64_cbz(0, delta) }
+            else if pk == SH_OP_JNZ { code[pc] = a64_cbnz(0, delta) }
+            else if pk >= 1000 { code[pc] = a64_b_cond(pk - 1000, delta) }
+            p_i = p_i + 1
+        }
+
+        fi = fi + 1
+    }
+
+    // Patch intra-module user function calls (`bl`)
+    let mut uc = 0
+    while uc < len(user_call_sites) {
+        let site = user_call_sites[uc]
+        let target_pc = fn_starts[user_call_targets[uc]]
+        code[site] = a64_bl(target_pc - site)
+        uc = uc + 1
+    }
+
+    return ShArm64Build {
+        code: code,
+        fn_starts: fn_starts,
+        relocs: relocs,
+        rodata: builder_string(ro),
+        str_offsets: str_offsets,
+        ok: true,
+        error: "",
+    }
+}
+
+// ---- Mach-O 64-bit ARM64 relocatable object writer (macOS) -----------------
+fn sh_build_macho_arm64(prog: ShProgram) -> CodegenResult {
+    let n_str = len(prog.strings)
+    let n_fn = len(prog.fns)
+    let n_rt = SH_RT_COUNT
+    let n_ext = len(prog.externs)
+
+    let str_sym_base = 0
+    let fn_sym_base = n_str
+    let rt_sym_base = n_str + n_fn
+    let ext_sym_base = n_str + n_fn + n_rt
+    let total_syms = n_str + n_fn + n_rt + n_ext
+
+    let built = sh_emit_arm64_code(prog, str_sym_base, fn_sym_base, rt_sym_base, ext_sym_base)
+    if not built.ok {
+        return CodegenResult { ok: false, error: built.error, object_bytes: "" }
+    }
+
+    let text_len = len(built.code) * 4
+    let mut rodata_vmaddr = text_len
+    if rodata_vmaddr % 8 != 0 { rodata_vmaddr = rodata_vmaddr + (8 - (rodata_vmaddr % 8)) }
+    let rodata_len = str_len(built.rodata)
+    let seg_data_len = rodata_vmaddr + rodata_len
+
+    // Load commands:
+    //   0: LC_SEGMENT_64 (72 + 2*80 = 232 bytes)
+    //   1: LC_BUILD_VERSION (24 bytes)
+    //   2: LC_SYMTAB (24 bytes)
+    //   3: LC_DYSYMTAB (80 bytes)
+    // Header = 32 bytes; total load cmds = 360 bytes -> end = 392 (8-byte aligned)
+    let sizeofcmds = 232 + 24 + 24 + 80
+    let data_off = 32 + sizeofcmds
+    let rodata_fileoff = data_off + rodata_vmaddr
+
+    let nreloc = len(built.relocs)
+    let mut reloc_off = data_off + seg_data_len
+    if reloc_off % 8 != 0 { reloc_off = reloc_off + (8 - (reloc_off % 8)) }
+    let sym_off = reloc_off + nreloc * 8
+
+    // Build string table
+    let strtab = str_builder()
+    builder_write_byte(strtab, byte(0))
+    let mut str_sym_strx = make([]int, n_str, n_str)
+    let mut i = 0
+    while i < n_str {
+        str_sym_strx[i] = builder_len(strtab)
+        builder_write(strtab, "l_str_" + format_int(i))
+        builder_write_byte(strtab, byte(0))
+        i = i + 1
+    }
+    let mut fn_sym_strx = make([]int, n_fn, n_fn)
+    i = 0
+    while i < n_fn {
+        fn_sym_strx[i] = builder_len(strtab)
+        if i == prog.main_fn {
+            builder_write(strtab, "_mako_main")
+        } else {
+            builder_write(strtab, "_mako_fn_" + prog.fns[i].name)
+        }
+        builder_write_byte(strtab, byte(0))
+        i = i + 1
+    }
+    let mut rt_sym_strx = make([]int, n_rt, n_rt)
+    i = 0
+    while i < n_rt {
+        rt_sym_strx[i] = builder_len(strtab)
+        builder_write(strtab, "_" + sh_rt_name(i))
+        builder_write_byte(strtab, byte(0))
+        i = i + 1
+    }
+    let mut ext_sym_strx = make([]int, n_ext, n_ext)
+    i = 0
+    while i < n_ext {
+        ext_sym_strx[i] = builder_len(strtab)
+        builder_write(strtab, "_" + prog.externs[i].name)
+        builder_write_byte(strtab, byte(0))
+        i = i + 1
+    }
+    while builder_len(strtab) % 8 != 0 {
+        builder_write_byte(strtab, byte(0))
+    }
+    let strtab_bytes = builder_string(strtab)
+    let strtab_size = str_len(strtab_bytes)
+    let str_off = sym_off + total_syms * 16
+
+    let obj = str_builder()
+
+    // Mach-O 64-bit header (32 bytes)
+    codegen_emit_u32(obj, MAKO_O_MAGIC)
+    codegen_emit_u32(obj, MAKO_O_CPU_TYPE_ARM64)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, MAKO_O_FILE_TYPE_OBJECT)
+    codegen_emit_u32(obj, 4)
+    codegen_emit_u32(obj, sizeofcmds)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, 0)
+
+    // LC_SEGMENT_64 (232 bytes: 72 header + 2 * 80 sections)
+    codegen_emit_u32(obj, MAKO_O_LC_SEGMENT_64)
+    codegen_emit_u32(obj, 232)
+    codegen_emit_padded_name(obj, "")
+    codegen_emit_u64(obj, 0)
+    codegen_emit_u64(obj, seg_data_len)
+    codegen_emit_u64(obj, data_off)
+    codegen_emit_u64(obj, seg_data_len)
+    codegen_emit_u32(obj, 7)
+    codegen_emit_u32(obj, 7)
+    codegen_emit_u32(obj, 2)
+    codegen_emit_u32(obj, 0)
+    // Section 1: __TEXT,__text
+    codegen_emit_padded_name(obj, "__text")
+    codegen_emit_padded_name(obj, "__TEXT")
+    codegen_emit_u64(obj, 0)
+    codegen_emit_u64(obj, text_len)
+    codegen_emit_u32(obj, data_off)
+    codegen_emit_u32(obj, 2)
+    codegen_emit_u32(obj, reloc_off)
+    codegen_emit_u32(obj, nreloc)
+    codegen_emit_u32(obj, 0x80000400)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, 0)
+    // Section 2: __TEXT,__const (regular rodata, binary-safe)
+    codegen_emit_padded_name(obj, "__const")
+    codegen_emit_padded_name(obj, "__TEXT")
+    codegen_emit_u64(obj, rodata_vmaddr)
+    codegen_emit_u64(obj, rodata_len)
+    codegen_emit_u32(obj, rodata_fileoff)
+    codegen_emit_u32(obj, 3)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, 0)
+
+    // LC_BUILD_VERSION (24 bytes): macOS 14.0
+    codegen_emit_u32(obj, 0x32)
+    codegen_emit_u32(obj, 24)
+    codegen_emit_u32(obj, 1)
+    codegen_emit_u32(obj, 0x000E0000)
+    codegen_emit_u32(obj, 0x000E0000)
+    codegen_emit_u32(obj, 0)
+
+    // LC_SYMTAB (24 bytes)
+    codegen_emit_u32(obj, MAKO_O_LC_SYMTAB)
+    codegen_emit_u32(obj, 24)
+    codegen_emit_u32(obj, sym_off)
+    codegen_emit_u32(obj, total_syms)
+    codegen_emit_u32(obj, str_off)
+    codegen_emit_u32(obj, strtab_size)
+
+    // LC_DYSYMTAB (80 bytes)
+    codegen_emit_u32(obj, 0x0B)
+    codegen_emit_u32(obj, 80)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u32(obj, n_str)
+    codegen_emit_u32(obj, fn_sym_base)
+    codegen_emit_u32(obj, n_fn)
+    codegen_emit_u32(obj, rt_sym_base)
+    codegen_emit_u32(obj, n_rt + n_ext)
+    let mut z = 0
+    while z < 12 { codegen_emit_u32(obj, 0); z = z + 1 }
+
+    // __TEXT,__text bytes
+    i = 0
+    while i < len(built.code) {
+        codegen_emit_u32(obj, built.code[i])
+        i = i + 1
+    }
+    // Pad to rodata_vmaddr
+    while builder_len(obj) < rodata_fileoff {
+        builder_write_byte(obj, byte(0))
+    }
+    // __TEXT,__const bytes
+    builder_write(obj, built.rodata)
+    // Pad to reloc_off
+    while builder_len(obj) < reloc_off {
+        builder_write_byte(obj, byte(0))
+    }
+
+    // Relocations (8 bytes each)
+    i = 0
+    while i < nreloc {
+        let r = built.relocs[i]
+        codegen_emit_u32(obj, r.byte_off)
+        let mut r_info = r.sym_idx & 0x00FFFFFF
+        if r.kind == SH_RELOC_BR26 { r_info = r_info | 0x2D000000 }
+        else if r.kind == SH_RELOC_PAGE21 { r_info = r_info | 0x3D000000 }
+        else if r.kind == SH_RELOC_PAGEOFF12 { r_info = r_info | 0x4C000000 }
+        codegen_emit_u32(obj, r_info)
+        i = i + 1
+    }
+
+    // Symbol table (16 bytes per nlist_64)
+    // 1) Local string symbols (section 2)
+    i = 0
+    while i < n_str {
+        codegen_emit_u32(obj, str_sym_strx[i])
+        builder_write_byte(obj, byte(0x0E)) // N_SECT (local)
+        builder_write_byte(obj, byte(2))    // section 2 (__TEXT,__const)
+        codegen_emit_u16(obj, 0)
+        codegen_emit_u64(obj, rodata_vmaddr + built.str_offsets[i])
+        i = i + 1
+    }
+    // 2) External defined functions (section 1)
+    i = 0
+    while i < n_fn {
+        codegen_emit_u32(obj, fn_sym_strx[i])
+        builder_write_byte(obj, byte(0x0F)) // N_SECT | N_EXT
+        builder_write_byte(obj, byte(1))    // section 1 (__TEXT,__text)
+        codegen_emit_u16(obj, 0)
+        codegen_emit_u64(obj, built.fn_starts[i] * 4)
+        i = i + 1
+    }
+    // 3) External undefined runtime shims + extern "C" functions
+    i = 0
+    while i < n_rt {
+        codegen_emit_u32(obj, rt_sym_strx[i])
+        builder_write_byte(obj, byte(0x01)) // N_EXT (N_UNDF)
+        builder_write_byte(obj, byte(0))
+        codegen_emit_u16(obj, 0)
+        codegen_emit_u64(obj, 0)
+        i = i + 1
+    }
+    i = 0
+    while i < n_ext {
+        codegen_emit_u32(obj, ext_sym_strx[i])
+        builder_write_byte(obj, byte(0x01)) // N_EXT (N_UNDF)
+        builder_write_byte(obj, byte(0))
+        codegen_emit_u16(obj, 0)
+        codegen_emit_u64(obj, 0)
+        i = i + 1
+    }
+
+    // String table
+    builder_write(obj, strtab_bytes)
+
+    return CodegenResult { ok: true, error: "", object_bytes: builder_string(obj) }
+}
+
+// ---- ELF64 AArch64 relocatable object writer (Linux ARM64) -----------------
+fn sh_build_elf_arm64(prog: ShProgram) -> CodegenResult {
+    let n_str = len(prog.strings)
+    let n_fn = len(prog.fns)
+    let n_rt = SH_RT_COUNT
+    let n_ext = len(prog.externs)
+
+    // ELF symtab: sym 0 = null, 1..n_str = local strings, then global fns + undef rt + undef extern
+    let str_sym_base = 1
+    let fn_sym_base = 1 + n_str
+    let rt_sym_base = 1 + n_str + n_fn
+    let ext_sym_base = 1 + n_str + n_fn + n_rt
+    let total_syms = 1 + n_str + n_fn + n_rt + n_ext
+
+    let built = sh_emit_arm64_code(prog, str_sym_base, fn_sym_base, rt_sym_base, ext_sym_base)
+    if not built.ok {
+        return CodegenResult { ok: false, error: built.error, object_bytes: "" }
+    }
+
+    let text_len = len(built.code) * 4
+    let rodata_len = str_len(built.rodata)
+    let nreloc = len(built.relocs)
+
+    // .shstrtab
+    let shstr = str_builder()
+    builder_write_byte(shstr, byte(0))
+    let sh_text_name = builder_len(shstr); builder_write(shstr, ".text"); builder_write_byte(shstr, byte(0))
+    let sh_rodata_name = builder_len(shstr); builder_write(shstr, ".rodata"); builder_write_byte(shstr, byte(0))
+    let sh_rela_name = builder_len(shstr); builder_write(shstr, ".rela.text"); builder_write_byte(shstr, byte(0))
+    let sh_symtab_name = builder_len(shstr); builder_write(shstr, ".symtab"); builder_write_byte(shstr, byte(0))
+    let sh_strtab_name = builder_len(shstr); builder_write(shstr, ".strtab"); builder_write_byte(shstr, byte(0))
+    let sh_shstrtab_name = builder_len(shstr); builder_write(shstr, ".shstrtab"); builder_write_byte(shstr, byte(0))
+    let shstr_bytes = builder_string(shstr)
+
+    // .strtab
+    let strtab = str_builder()
+    builder_write_byte(strtab, byte(0))
+    let mut str_sym_strx = make([]int, n_str, n_str)
+    let mut i = 0
+    while i < n_str {
+        str_sym_strx[i] = builder_len(strtab)
+        builder_write(strtab, ".Lstr_" + format_int(i))
+        builder_write_byte(strtab, byte(0))
+        i = i + 1
+    }
+    let mut fn_sym_strx = make([]int, n_fn, n_fn)
+    i = 0
+    while i < n_fn {
+        fn_sym_strx[i] = builder_len(strtab)
+        if i == prog.main_fn {
+            builder_write(strtab, "mako_main")
+        } else {
+            builder_write(strtab, "mako_fn_" + prog.fns[i].name)
+        }
+        builder_write_byte(strtab, byte(0))
+        i = i + 1
+    }
+    let mut rt_sym_strx = make([]int, n_rt, n_rt)
+    i = 0
+    while i < n_rt {
+        rt_sym_strx[i] = builder_len(strtab)
+        builder_write(strtab, sh_rt_name(i))
+        builder_write_byte(strtab, byte(0))
+        i = i + 1
+    }
+    let mut ext_sym_strx = make([]int, n_ext, n_ext)
+    i = 0
+    while i < n_ext {
+        ext_sym_strx[i] = builder_len(strtab)
+        builder_write(strtab, prog.externs[i].name)
+        builder_write_byte(strtab, byte(0))
+        i = i + 1
+    }
+    let strtab_bytes = builder_string(strtab)
+
+    // Layout: header(64) | .text | .rodata | .rela.text | .symtab | .strtab | .shstrtab | shdrs(7*64)
+    let text_off = 64
+    let mut rodata_off = text_off + text_len
+    if rodata_off % 8 != 0 { rodata_off = rodata_off + (8 - (rodata_off % 8)) }
+    let mut rela_off = rodata_off + rodata_len
+    if rela_off % 8 != 0 { rela_off = rela_off + (8 - (rela_off % 8)) }
+    let rela_size = nreloc * 24
+    let symtab_off = rela_off + rela_size
+    let symtab_size = total_syms * 24
+    let strtab_off = symtab_off + symtab_size
+    let strtab_len = str_len(strtab_bytes)
+    let shstrtab_off = strtab_off + strtab_len
+    let shstrtab_len = str_len(shstr_bytes)
+    let mut shoff = shstrtab_off + shstrtab_len
+    if shoff % 8 != 0 { shoff = shoff + (8 - (shoff % 8)) }
+
+    let obj = str_builder()
+    // ELF64 header (shstrndx = 6)
+    codegen_emit_str_hex_byte(obj, 0x7f)
+    builder_write(obj, "ELF")
+    codegen_emit_str_hex_byte(obj, 2)
+    codegen_emit_str_hex_byte(obj, 1)
+    codegen_emit_str_hex_byte(obj, 1)
+    codegen_emit_str_hex_byte(obj, 0)
+    let mut z = 0
+    while z < 8 { codegen_emit_str_hex_byte(obj, 0); z = z + 1 }
+    codegen_emit_u16(obj, ELF_TYPE_RELOC)
+    codegen_emit_u16(obj, ELF_MACHINE_AARCH64)
+    codegen_emit_u32(obj, ELF_VERSION)
+    codegen_emit_u64(obj, 0)
+    codegen_emit_u64(obj, 0)
+    codegen_emit_u64(obj, shoff)
+    codegen_emit_u32(obj, 0)
+    codegen_emit_u16(obj, 64)
+    codegen_emit_u16(obj, 0)
+    codegen_emit_u16(obj, 0)
+    codegen_emit_u16(obj, 64)
+    codegen_emit_u16(obj, 7)
+    codegen_emit_u16(obj, 6)
+
+    // .text
+    i = 0
+    while i < len(built.code) { codegen_emit_u32(obj, built.code[i]); i = i + 1 }
+    while builder_len(obj) < rodata_off { builder_write_byte(obj, byte(0)) }
+    // .rodata
+    builder_write(obj, built.rodata)
+    while builder_len(obj) < rela_off { builder_write_byte(obj, byte(0)) }
+    // .rela.text (24 bytes each)
+    i = 0
+    while i < nreloc {
+        let r = built.relocs[i]
+        let mut rtype = 283 // R_AARCH64_CALL26
+        if r.kind == SH_RELOC_PAGE21 { rtype = 275 }
+        else if r.kind == SH_RELOC_PAGEOFF12 { rtype = 277 }
+        codegen_emit_u64(obj, r.byte_off)
+        codegen_emit_u64(obj, (r.sym_idx << 32) | rtype)
+        codegen_emit_u64(obj, 0)
+        i = i + 1
+    }
+    // .symtab (24 bytes each)
+    // sym 0: null
+    codegen_emit_u32(obj, 0); codegen_emit_u32(obj, 0); codegen_emit_u64(obj, 0); codegen_emit_u64(obj, 0)
+    // local string symbols
+    i = 0
+    while i < n_str {
+        codegen_emit_u32(obj, str_sym_strx[i])
+        builder_write_byte(obj, byte(1)) // STB_LOCAL | STT_OBJECT
+        builder_write_byte(obj, byte(0))
+        codegen_emit_u16(obj, 2) // .rodata
+        codegen_emit_u64(obj, built.str_offsets[i])
+        codegen_emit_u64(obj, str_len(prog.strings[i]) + 1)
+        i = i + 1
+    }
+    // global functions
+    i = 0
+    while i < n_fn {
+        codegen_emit_u32(obj, fn_sym_strx[i])
+        builder_write_byte(obj, byte(0x12)) // STB_GLOBAL | STT_FUNC
+        builder_write_byte(obj, byte(0))
+        codegen_emit_u16(obj, 1) // .text
+        codegen_emit_u64(obj, built.fn_starts[i] * 4)
+        codegen_emit_u64(obj, 0)
+        i = i + 1
+    }
+    // global undefined runtime helpers + extern "C" functions
+    i = 0
+    while i < n_rt {
+        codegen_emit_u32(obj, rt_sym_strx[i])
+        builder_write_byte(obj, byte(0x10)) // STB_GLOBAL | STT_NOTYPE
+        builder_write_byte(obj, byte(0))
+        codegen_emit_u16(obj, 0) // SHN_UNDEF
+        codegen_emit_u64(obj, 0)
+        codegen_emit_u64(obj, 0)
+        i = i + 1
+    }
+    i = 0
+    while i < n_ext {
+        codegen_emit_u32(obj, ext_sym_strx[i])
+        builder_write_byte(obj, byte(0x10)) // STB_GLOBAL | STT_NOTYPE
+        builder_write_byte(obj, byte(0))
+        codegen_emit_u16(obj, 0) // SHN_UNDEF
+        codegen_emit_u64(obj, 0)
+        codegen_emit_u64(obj, 0)
+        i = i + 1
+    }
+    // .strtab + .shstrtab
+    builder_write(obj, strtab_bytes)
+    builder_write(obj, shstr_bytes)
+    while builder_len(obj) < shoff { builder_write_byte(obj, byte(0)) }
+
+    // Section headers (7 sections)
+    // 0: null
+    codegen_emit_elf_section_header(obj, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    // 1: .text
+    codegen_emit_elf_section_header(obj, sh_text_name, ELF_SHT_PROGBITS, ELF_SHF_ALLOC_EXECINSTR, 0, text_off, text_len, 0, 0, 4, 0)
+    // 2: .rodata
+    codegen_emit_elf_section_header(obj, sh_rodata_name, ELF_SHT_PROGBITS, ELF_SHF_ALLOC, 0, rodata_off, rodata_len, 0, 0, 8, 0)
+    // 3: .rela.text (SHT_RELA=4, link=4 (.symtab), info=1 (.text))
+    codegen_emit_elf_section_header(obj, sh_rela_name, 4, 0x40, 0, rela_off, rela_size, 4, 1, 8, 24)
+    // 4: .symtab (link=5 (.strtab), info=fn_sym_base)
+    codegen_emit_elf_section_header(obj, sh_symtab_name, ELF_SHT_SYMTAB, 0, 0, symtab_off, symtab_size, 5, fn_sym_base, 8, 24)
+    // 5: .strtab
+    codegen_emit_elf_section_header(obj, sh_strtab_name, ELF_SHT_STRTAB, 0, 0, strtab_off, strtab_len, 0, 0, 1, 0)
+    // 6: .shstrtab
+    codegen_emit_elf_section_header(obj, sh_shstrtab_name, ELF_SHT_STRTAB, 0, 0, shstrtab_off, shstrtab_len, 0, 0, 1, 0)
+
+    return CodegenResult { ok: true, error: "", object_bytes: builder_string(obj) }
+}

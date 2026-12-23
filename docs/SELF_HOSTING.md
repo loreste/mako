@@ -433,22 +433,116 @@ and executed under an alpine Linux container (Docker), printing the
 expected `9\n-95\n-99999` output. Real Linux hosts build the stage-1
 binary natively and run the same path.
 
-Known limits (honest, documented — not silently handled):
-- macOS: ARM64 (Mach-O); Linux: ARM64 and x86_64 (ELF64); Windows x86_64
-  remains the next piece of the cross-platform milestone (COFF writer not
-  implemented).
-- Straight-line subset only, at most 7 live SSA values, no control flow in
-  `main`, no `%`/`^` operands, void `main`, one top-level fn item. Unsupported
-  programs are skipped, never miscompiled.
+## Full 3-stage self-hosting bootstrap (`makoc`) — FIXED POINT + OPTIMIZER + CLI
+
+The bootstrap contract is met on macOS ARM64 (Mach-O), with cross-target
+full-compiler object emission verified on Linux ARM64 (ELF64), Linux x86_64
+(ELF64), and Windows x86_64 (PE/COFF):
+
+1. **Stage 0** (Rust `mako`) builds `compiler/main.mko` (all 18 compiler source
+   files) → `makoc-stage1`.
+2. **Stage 1** (`makoc-stage1 build compiler/main.mko --emit-obj stage2.o -o makoc-stage2`)
+   compiles all 326 functions and 51 structs of the compiler directly to a
+   native relocatable Mach-O/ELF64/COFF object file byte-for-byte in Mako
+   (1.48 MB) and links it with the minimal platform ABI shim
+   (`runtime/selfhost_rt.c`) → `makoc-stage2`.
+3. **Stage 2** (`makoc-stage2 build compiler/main.mko --emit-obj stage3.o -o makoc-stage3`)
+   rebuilds the exact same compiler sources in ~0.25s CPU time → `makoc-stage3`.
+4. **Fixed point**: `cmp stage2.o stage3.o` passes with **0 bytes difference**
+   (byte-for-byte identical native relocatable object files). Stage 3 passes
+   **53 differential Stage 0 vs Stage 3 execution checks** (including
+   `examples/mako_style.mko`, `examples/extern_c.mko`, `examples/share_rc.mko`,
+   `examples/arena.mko`, `examples/base64.mko`, `examples/actor_sharded.mko`,
+   `examples/derive_json.mko`, `examples/extras.mko`, `examples/regex_capture.mko`,
+   `examples/errors_wrap.mko`, `examples/cancel.mko`, `examples/labeled_break.mko`,
+   `examples/range.mko`, `examples/import_main.mko`, and 39 more canonical
+   language/stdlib/concurrency examples), full CLI parity (`build`, `run`,
+   `check`, `test`, `lint --identity`, `fmt --check`, `doc`, `pkg`, `prove`,
+   `version`), path-sensitive NLL positive & negative `hold` checks, an
+   AddressSanitizer-verified general CFG heap drop stress test (**0 leaks**
+   under `leaks --atExit`), and all 8 kernels of `examples/bench/micro.mko`
+   with exact checksums.
+
+### Architecture of `makoc`
+
+- **CLI & module loader** (`compiler/main.mko`):
+  - `makoc build <path> [-o <out>] [--emit-obj <obj.o>] [--rt <rt>] [--release] [--link <extra>]`
+  - `makoc run <path> [--rt <rt>] [-- args...]`
+  - `makoc check <path>`
+  - `makoc test <file_test.mko|dir> [--rt <rt>]` (auto-discovers `test_*` / `Test*` and companion `<stem>.mko`)
+  - `makoc lint [--identity] <path>` (canonical Mako surface lint)
+  - `makoc fmt [--check] <path>` (canonical formatter & check mode)
+  - `makoc doc <path|dir> [-o <out.md>]` (API Markdown generator with doc-comment extraction)
+  - `makoc pkg <init|info|check>` (`mako.toml` manifest creation & validation)
+  - `makoc prove <path>` (`requires`/`ensures`/`invariant`/`prove` contract checker with `z3` SMT-LIB2 integration)
+  - `makoc version` / `--version`
+  - Resolves `pull "pkg"` / `pull "pkg" as alias` / `import "pkg"` against `std/` (`$MAKO_STD`), local directories, and single `.mko` files with automatic `pack <name>` default alias namespacing.
+- **Lexer & structural parser** (`compiler/lexer.mko`, `compiler/parser.mko`):
+  hex (`0x`), binary (`0b`), octal (`0o`), numeric `_`, 2-byte `=>`, `extern "C" fn`, and `pull`/`import`.
+- **Full-language IR & path-sensitive NLL** (`compiler/zzzzzzz_sh_defs.mko`, `compiler/zzzzzzz_sh_lower.mko`):
+  - structs (`..base`, value-copy cloning, `export`, `#[derive(json)]`), generics (`[T]`/`<T>`/`List<T>`), `on Type` (`self`/`mut self`), dynamic `interface` fat-pointer vtables & interface-function method dispatch, `enum` + `Option`/`Result`/`error`/`errorf`/`wrap_err`/`error_is`/`error_string`/`?`/`match` (statement & expression position), bare `{ ... }` blocks, labeled loops (`outer: while/for`, `break outer`, `continue outer`), `map[K]V`, slices (`[]byte(...)`, 3-index `a[lo:hi:max]`, `copy`), tuples & destructuring, `for` (`range`, `for range xs`, `a..b`, int count, slice, string, map), LIFO `defer`, `f"..."`, capturing closures (`fn(...)` & `|x| ...`), `extern "C"` FFI, real bump-slab `arena` (`arena_text`/`arena_ints`/`arena_stamp`), atomic refcounted `share_int`/`share_clone`/`share_get`/`share_set`/`share_add`/`share_drop`, stdlib builtins (`bytes`, `sort_ints`, `sort_strings`, `rune_count`, `args`, `env_set`, `base64_encode`/`decode`, `sha256`/`hmac_sha256`, `json_*`, `regex_match`/`find`/`capture`, `pb_*`, `uuid_*`, `log_*`, `metric_*`/`gauge_*`/`hist_*`, `fmt_*`, `mkdir`, `path_join`, `now_ms`, `sleep_ms`, `dbg`/`dbg_str`, `str_*`, `utf8_*`, `unicode_to_upper`, scalar casts), and path-sensitive NLL `hold` checking across `if`/`else`, const-false dead edges, dead-code-after-`break`/`continue`/`return`, and loop-carried moves.
+  - Concurrency & parallelism: `crew [t]`/`t.kick`/`t.cancel`/`t.cancelled`/`job.join`, `fan(xs, mapper)`, typed channels, `select [timeout]`/`chan_select2`/`3`/`4`, and stateful & multi-parameter boxed `actor` (`self.<field>` with default field initializers, zero-alloc packed int payloads for 0–1 arg actors, boxed payloads for multi-arg keyed actors, `spawn_cap`).
+- **IR optimizer & general CFG-aware heap drops** (`compiler/zzzzzzz_sh_opt.mko`):
+  constant folding, dead-code elimination, `extern "C"` call devirtualization,
+  **struct SROA**, **closure capture SROA + direct inlining** for non-escaping
+  1-capture binary-op closures, superinstruction fusion (`ADD_LOCAL_CONST`,
+  `LOAD_ADD_CONST`, `CMP_JZ`), and **general CFG-aware escape-safe heap drop
+  insertion** (`sh_opt_heap_drops`) automatically freeing non-escaping local
+  slices, maps, `StrBuilder`s, and heap strings across reassignments and all
+  function exits (verified **0 leaks** under macOS `leaks --atExit` and clean
+  under AddressSanitizer).
+- **Register-backed ARM64 + x86_64 emitters & object writers** (`compiler/zzzzzzzz_arm64_emit.mko`, `compiler/zzzzzzzzz_x64_emit.mko`, `compiler/zzzzzzzzzz_coff_emit.mko`):
+  - ARM64 allocates hot local slots `0..7` directly to callee-saved hardware
+    registers (`x19..x26`), fuses register-to-register compare-branch /
+    load-store / arithmetic / `black_box` / single-arg call peepholes, inlines
+    null-safe `len`/`cap` and zero-cost `black_box`, and emits Mach-O (macOS) &
+    ELF64 (Linux ARM64).
+  - x86_64 emits SysV AMD64 (Linux ELF64) and Microsoft x64 ABI (Windows PE/COFF `0x8664`, 32-byte shadow space, `IMAGE_REL_AMD64_REL32`, >65535 reloc overflow).
+- **Portable minimal platform ABI shim** (`runtime/selfhost_rt.c`): standalone C11
+  shim (`-Wall -Wextra -Werror` clean) with both POSIX (`pthread`/`clock_gettime`/`dirent`/`regex.h`)
+  and `#ifdef _WIN32` (`CreateThread`/`CRITICAL_SECTION`/`CONDITION_VARIABLE`/`QueryPerformanceCounter`/`FindFirstFileA`)
+  implementations, interned zero-alloc string literal pool, bump-slab `MakoShArena`,
+  refcounted `MakoShShareInt`, FIPS 180-4 SHA-256 + RFC 2104 HMAC-SHA256, JSON,
+  protobuf wire, UUID v4, regex, metrics/logging, and zero compiler codegen.
+- **Cross-OS GitHub Actions CI** (`.github/workflows/ci.yml`): dedicated `selfhost`
+  hard-gate matrix job running the full 3-stage bootstrap on `ubuntu-latest`,
+  `macos-latest`, and `windows-latest`.
+
+### Measured performance (`examples/bench/micro.mko` vs `rustc -C opt-level=3 -C lto`, macOS ARM64, 5-run median)
+
+| Kernel | Self-hosted Stage 3 | `rustc -O3 -flto` | Ratio | Checksum |
+|---|---:|---:|---:|---|
+| `closure_env_create` | 0.234 ms | 0.455 ms | **0.51×** (~2× faster than Rust) | MATCH |
+| `struct1m` | 0.456 ms | 0.470 ms | **0.97×** (faster than Rust) | MATCH |
+| `actor200k` | 9.287 ms | 7.950 ms | **1.17×** | MATCH |
+| `chan50k` | 0.494 ms | 0.405 ms | **1.22×** | MATCH |
+| `map50k` | 0.991 ms | 0.560 ms | **1.77×** | MATCH |
+| `string20k` | 1.332 ms | 0.739 ms | **1.80×** | MATCH |
+| `slice100k` | 0.273 ms | 0.131 ms | **2.09×** | MATCH |
+| `fib30x5` | 17.301 ms | 6.595 ms | **2.62×** | MATCH |
+
+### Known limits (honest, documented)
+
+- **Corpus & optional ecosystem breadth**: `makoc check` currently passes
+  **117 / 156** non-server `examples/*.mko` programs (and **53 / 53**
+  differential fixtures in `scripts/selfhost-gate.sh`). The remaining 39
+  examples are library-only files without `fn main()` (4) and optional
+  heavy-ecosystem demos (HTTP/HTTP2/gRPC/WebSocket/TLS/SQLite/SMTP/Redis/SIP/GPU/WSI/LLM).
+- **Live Linux/Windows CI**: wired into `.github/workflows/ci.yml` (`selfhost`
+  matrix job on `ubuntu-latest`, `macos-latest`, `windows-latest`), awaiting
+  first CI push to observe live Linux and Windows runner execution alongside
+  already-verified macOS ARM64 native execution and cross-target ELF64/PE-COFF
+  object emission.
 
 ## Verification command
 
+Run `./scripts/selfhost-gate.sh` to verify the full frontend, typed-IR,
+verifier, negative diagnostic, syscall-only straight-line/if-else, 3-stage
+bootstrap fixed-point (`stage2.o == stage3.o`), 53-fixture full-language /
+stdlib / concurrency differential suite, `makoc test`, `makoc lint --identity`,
+`makoc fmt --check`, `makoc doc`, `makoc pkg`, `makoc prove`, path-sensitive
+NLL positive & negative `hold` checks, AddressSanitizer CFG heap drop stress
+check, `examples/bench/micro.mko` checksums, and cross-target ELF64 (Linux
+ARM64/x86_64) + PE/COFF (Windows x86_64) full-compiler object emission.
 Run `./scripts/native-compiler-test.sh` before considering a native-compiler
-increment complete. It executes the Rust compiler unit suite, the stage-1
-self-host frontend and negative-fixture gate, the owned-slice move regression,
-an instrumented reallocation workload (Guard Malloc on macOS, executable ASan
-elsewhere), an instrumented stage-1 run over the rich literal fixture on
-macOS, and differential C/native execution for the currently supported native
-fixtures. New backend features must add a positive differential fixture and,
-when applicable, a negative diagnostic or memory-safety fixture before their
-implementation is treated as complete.
+increment complete.

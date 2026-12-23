@@ -1,0 +1,157 @@
+// Comprehensive self-hosted compiler language parity differential fixture.
+// Compiled and executed by both Stage 0 and Stage 3 to verify semantic parity
+// across generics, `on Type` methods (`self` & `mut self`), interfaces, enums,
+// Option/Result + `?`, `match`, maps, tuples, `for` loops, capturing closures,
+// `defer` LIFO on early return, f-strings, struct updates, and `arena`.
+
+struct Counter {
+    n: int
+    step: int
+}
+
+on Counter {
+    fn read(self) -> int {
+        return self.n
+    }
+
+    fn bump(mut self) -> int {
+        self.n = self.n + self.step
+        return self.n
+    }
+}
+
+interface Measurable {
+    fn measure(int) -> int
+}
+
+fn Measurable_measure(self: Counter, bias: int) -> int {
+    return self.n + bias
+}
+
+fn run_measure(m: Measurable, bias: int) -> int {
+    return m.measure(bias)
+}
+
+enum Op {
+    Add(int, int),
+    Neg(int),
+    Zero,
+}
+
+fn eval_op(op: Op) -> int {
+    match op {
+        Add(a, b) => a + b,
+        Neg(x) => -x,
+        Zero => 0,
+    }
+}
+
+fn identity[T](x: T) -> T {
+    return x
+}
+
+fn first[T](a: T, b: T) -> T {
+    return a
+}
+
+fn divmod(a: int, b: int) -> (int, int) {
+    return (a / b, a % b)
+}
+
+fn checked_div(a: int, b: int) -> Result[int, string] {
+    if b == 0 {
+        return error("div by zero")
+    }
+    return Ok(a / b)
+}
+
+fn chain_div(a: int, b: int, c: int) -> Result[int, string] {
+    let first = checked_div(a, b)?
+    let second = checked_div(first, c)?
+    return Ok(second)
+}
+
+fn show_res(r: Result[int, string]) -> int {
+    match r {
+        Ok(v) => v,
+        Err(e) => -999,
+    }
+}
+
+fn early_defer(x: int) -> int {
+    defer print("defer:outer")
+    defer print("defer:inner")
+    if x > 0 {
+        print("defer:early")
+        return x * 10
+    }
+    return 0
+}
+
+fn main() {
+    // 1. Generics
+    print_int(identity(42))
+    print(identity("mako"))
+    print_int(first(77, 99))
+
+    // 2. `on Type` methods (`self` + `mut self`) & struct update
+    let mut c = Counter { n: 10, step: 5 }
+    print_int(c.read())
+    print_int(c.bump())
+    print_int(c.read())
+    let c2 = Counter { ..c, step: 1 }
+    print_int(c2.n + c2.step)
+
+    // 3. Dynamic interface dispatch
+    let m: Measurable = c
+    print_int(m.measure(3))
+    print_int(run_measure(c2, 7))
+
+    // 4. Enums + match
+    print_int(eval_op(Add(8, 9)))
+    print_int(eval_op(Neg(12)))
+    print_int(eval_op(Zero))
+
+    // 5. Result + `?` propagation
+    print_int(show_res(chain_div(100, 5, 4)))
+    print_int(show_res(chain_div(100, 0, 4)))
+
+    // 6. Tuples + destructuring
+    let q, r = divmod(23, 5)
+    print(f"q={q},r={r}")
+
+    // 7. Maps
+    let mut scores = make(map[string]int)
+    scores["alpha"] = 10
+    scores["beta"] = 25
+    let mut msum = 0
+    for k, v in range scores {
+        msum = msum + v
+    }
+    print_int(msum)
+
+    // 8. `for` loops (slice + int count)
+    let nums = [2, 4, 6, 8]
+    let mut acc = 0
+    for x in nums {
+        acc = acc + x
+    }
+    for i in 5 {
+        acc = acc + i
+    }
+    print_int(acc)
+
+    // 9. Defer LIFO on early return
+    print_int(early_defer(7))
+
+    // 10. Arena block
+    arena a {
+        let lbl = arena_text(a, "arena_ok")
+        print(lbl)
+    }
+
+    // 11. Parallel `fan` with capturing closure / pipe lambda
+    let xs = [1, 2, 3, 4]
+    let ys = fan(xs, |x| x * 3)
+    print_int(ys[0] + ys[1] + ys[2] + ys[3])
+}

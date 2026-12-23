@@ -34,6 +34,11 @@ for source in \
   "$repo_dir/compiler/zzzz_locals.mko" \
   "$repo_dir/compiler/zzzzz_types.mko" \
   "$repo_dir/compiler/zzzzzz_ir.mko" \
+  "$repo_dir/compiler/zzzzzzz_sh_defs.mko" \
+  "$repo_dir/compiler/zzzzzzz_sh_opt.mko" \
+  "$repo_dir/compiler/zzzzzzzz_arm64_emit.mko" \
+  "$repo_dir/compiler/zzzzzzzzz_x64_emit.mko" \
+  "$repo_dir/compiler/zzzzzzzzzz_coff_emit.mko" \
   "$repo_dir/compiler/main.mko"
 do
   result="$($stage1 "$source")"
@@ -450,4 +455,249 @@ if [[ "$if_else_output" != "42" ]]; then
   exit 1
 fi
 
-echo "selfhost frontend gate: ok"
+# ---------------------------------------------------------------------------
+# Full 3-stage self-hosting bootstrap fixed-point gate:
+#   Stage 0 (Rust)  builds compiler/main.mko -> stage 1
+#   Stage 1 (Mako)  builds compiler/main.mko -> stage 2 (+ stage2.o)
+#   Stage 2 (Mako)  builds compiler/main.mko -> stage 3 (+ stage3.o)
+#   Verify: stage2.o == stage3.o byte-for-byte, Stage 2 passes frontend/IR/
+#   negative/native-emission checks, and Stage 3 matches Stage 0 output on the
+#   bootstrap differential fixture.
+# ---------------------------------------------------------------------------
+rt_obj="/tmp/makoc-selfhost-rt.o"
+stage2_obj="/tmp/makoc-stage2.o"
+stage3_obj="/tmp/makoc-stage3.o"
+stage2="/tmp/makoc-stage2"
+stage3="/tmp/makoc-stage3"
+cc -std=c11 -O2 -pthread -c "$repo_dir/runtime/selfhost_rt.c" -o "$rt_obj"
+
+"$stage1" build "$repo_dir/compiler/main.mko" --rt "$rt_obj" --emit-obj "$stage2_obj" -o "$stage2"
+"$stage2" build "$repo_dir/compiler/main.mko" --rt "$rt_obj" --emit-obj "$stage3_obj" -o "$stage3"
+
+if ! cmp -s "$stage2_obj" "$stage3_obj"; then
+  echo "selfhost bootstrap gate: stage2.o and stage3.o are NOT byte-identical!" >&2
+  exit 1
+fi
+
+# Verify Stage 2 passes all internal smoke tests, literal/IR/negative/native gates,
+# plus the full 45k-token sh_lower frontend pass (0.12s in self-hosted Stage 2).
+stage2_sh_lower="$("$stage2" "$repo_dir/compiler/zzzzzzz_sh_lower.mko")"
+if [[ "$stage2_sh_lower" != tokens\ *\ items\ * ]]; then
+  echo "selfhost bootstrap gate: stage2 frontend failed on zzzzzzz_sh_lower.mko: $stage2_sh_lower" >&2
+  exit 1
+fi
+stage2_lit="$("$stage2" "$repo_dir/compiler/testdata/literals.mko")"
+if [[ "$stage2_lit" != "$literal_result" ]]; then
+  echo "selfhost bootstrap gate: stage2 literal output differs from stage1: $stage2_lit" >&2
+  exit 1
+fi
+stage2_ir="$("$stage2" "$repo_dir/compiler/testdata/typed_ir.mko")"
+if [[ "$stage2_ir" != "$typed_ir_result" ]]; then
+  echo "selfhost bootstrap gate: stage2 typed_ir output differs from stage1: $stage2_ir" >&2
+  exit 1
+fi
+if "$stage2" "$repo_dir/compiler/testdata/typed_ir_call_hold_after_move.mko" >/dev/null 2>&1; then
+  echo "selfhost bootstrap gate: stage2 failed to reject hold use-after-move" >&2
+  exit 1
+fi
+stage2_straight="$("$stage2" "$repo_dir/compiler/testdata/straight_line_integer.mko")"
+stage2_straight_exe="$(echo "$stage2_straight" | sed -n "s/^${marker}//p")"
+if [[ "$("$stage2_straight_exe" 2>&1)" != "$straight_expected" ]]; then
+  echo "selfhost bootstrap gate: stage2 straight-line output mismatch" >&2
+  exit 1
+fi
+
+# Differential test: Stage 0 vs Stage 3 on selfhost_bootstrap_smoke.mko + full-language parity suite
+smoke_src="$repo_dir/compiler/testdata/selfhost_bootstrap_smoke.mko"
+smoke_s0_exe="/tmp/makoc-smoke-s0"
+smoke_s3_exe="/tmp/makoc-smoke-s3"
+"$stage0" build "$smoke_src" --no-incremental -o "$smoke_s0_exe" >/dev/null
+"$stage3" build "$smoke_src" --rt "$rt_obj" -o "$smoke_s3_exe" >/dev/null
+smoke_s0_out="$("$smoke_s0_exe" 2>&1)"
+smoke_s3_out="$("$smoke_s3_exe" 2>&1)"
+if [[ "$smoke_s0_out" != "$smoke_s3_out" ]]; then
+  echo "selfhost bootstrap gate: stage0 vs stage3 output mismatch on smoke:" >&2
+  echo "--- stage0 ---" >&2
+  echo "$smoke_s0_out" >&2
+  echo "--- stage3 ---" >&2
+  echo "$smoke_s3_out" >&2
+  exit 1
+fi
+
+# Comprehensive full-language parity differential fixture (generics, on Type, mut self,
+# interfaces, enums, Result/?, match, tuples, maps, for, defer, f-strings, arena, fan)
+parity_src="$repo_dir/compiler/testdata/selfhost_lang_parity.mko"
+parity_s0_exe="/tmp/makoc-parity-s0"
+parity_s3_exe="/tmp/makoc-parity-s3"
+"$stage0" build --backend c "$parity_src" --no-incremental -o "$parity_s0_exe" >/dev/null
+"$stage3" build "$parity_src" --rt "$rt_obj" -o "$parity_s3_exe" >/dev/null
+parity_s0_out="$("$parity_s0_exe" 2>&1)"
+parity_s3_out="$("$parity_s3_exe" 2>&1)"
+if [[ "$parity_s0_out" != "$parity_s3_out" ]]; then
+  echo "selfhost bootstrap gate: stage0 vs stage3 output mismatch on selfhost_lang_parity:" >&2
+  echo "--- stage0 ---" >&2
+  echo "$parity_s0_out" >&2
+  echo "--- stage3 ---" >&2
+  echo "$parity_s3_out" >&2
+  exit 1
+fi
+
+# Canonical Mako examples differential sweep (Stage 0 vs Stage 3 native)
+for ex in \
+  "$repo_dir/examples/mako_style.mko" \
+  "$repo_dir/examples/extern_c.mko" \
+  "$repo_dir/examples/on_methods.mko" \
+  "$repo_dir/examples/enum_method.mko" \
+  "$repo_dir/examples/defer.mko" \
+  "$repo_dir/examples/hold_move.mko" \
+  "$repo_dir/examples/map.mko" \
+  "$repo_dir/examples/result.mko" \
+  "$repo_dir/examples/match.mko" \
+  "$repo_dir/examples/iface_dyn.mko" \
+  "$repo_dir/examples/concurrency.mko" \
+  "$repo_dir/examples/parallel.mko" \
+  "$repo_dir/examples/select_syntax.mko" \
+  "$repo_dir/examples/actor.mko" \
+  "$repo_dir/examples/tuples_chan.mko" \
+  "$repo_dir/examples/channels.mko" \
+  "$repo_dir/examples/generics_iface.mko" \
+  "$repo_dir/examples/share_rc.mko" \
+  "$repo_dir/examples/arena.mko" \
+  "$repo_dir/examples/share_match_arm.mko" \
+  "$repo_dir/examples/base64.mko" \
+  "$repo_dir/examples/hold_const_false_ok.mko" \
+  "$repo_dir/examples/hold_continue_ok.mko" \
+  "$repo_dir/examples/cancel.mko" \
+  "$repo_dir/examples/labeled_break.mko" \
+  "$repo_dir/examples/range.mko" \
+  "$repo_dir/examples/bytes.mko" \
+  "$repo_dir/examples/convert.mko" \
+  "$repo_dir/examples/slice64.mko" \
+  "$repo_dir/examples/stdlib.mko" \
+  "$repo_dir/examples/make_bytes.mko" \
+  "$repo_dir/examples/fmt_demo.mko" \
+  "$repo_dir/examples/log_ts.mko" \
+  "$repo_dir/examples/metrics.mko" \
+  "$repo_dir/examples/extras.mko" \
+  "$repo_dir/examples/derive_json.mko" \
+  "$repo_dir/examples/json_array.mko" \
+  "$repo_dir/examples/pb_simple.mko" \
+  "$repo_dir/examples/pb_key.mko" \
+  "$repo_dir/examples/pb_varint.mko" \
+  "$repo_dir/examples/sort.mko" \
+  "$repo_dir/examples/regex_seed.mko" \
+  "$repo_dir/examples/regex_capture.mko" \
+  "$repo_dir/examples/errors_wrap.mko" \
+  "$repo_dir/examples/dbg_demo.mko" \
+  "$repo_dir/examples/fs_polish.mko" \
+  "$repo_dir/examples/path_join.mko" \
+  "$repo_dir/examples/iface_method.mko" \
+  "$repo_dir/examples/iface_self.mko" \
+  "$repo_dir/examples/import_main.mko" \
+  "$repo_dir/examples/import_as_main.mko" \
+  "$repo_dir/examples/actor_sharded.mko"
+do
+  ex_s0_exe="/tmp/makoc-ex-s0"
+  ex_s3_exe="/tmp/makoc-ex-s3"
+  "$stage0" build "$ex" --no-incremental -o "$ex_s0_exe" >/dev/null 2>/dev/null
+  "$stage3" build "$ex" --rt "$rt_obj" -o "$ex_s3_exe" >/dev/null
+  ex_s0_out="$("$ex_s0_exe" 2>/dev/null)"
+  ex_s3_out="$("$ex_s3_exe" 2>/dev/null)"
+  if [[ "$ex_s0_out" != "$ex_s3_out" ]]; then
+    echo "selfhost bootstrap gate: stage0 vs stage3 mismatch on $ex" >&2
+    echo "--- stage0 ---" >&2
+    echo "$ex_s0_out" >&2
+    echo "--- stage3 ---" >&2
+    echo "$ex_s3_out" >&2
+    exit 1
+  fi
+done
+
+# CLI parity checks: version, check (path-sensitive NLL positive & negative), run, test, lint, fmt, doc, pkg, prove, and microbench checksums
+"$stage3" version >/dev/null
+"$stage3" check "$repo_dir/examples/hold_if_return_ok.mko" >/dev/null
+"$stage3" check "$repo_dir/examples/hold_break_ok.mko" >/dev/null
+"$stage3" check "$repo_dir/examples/hold_reassign.mko" >/dev/null
+"$stage3" test "$repo_dir/examples/testing/add_test.mko" --rt "$rt_obj" >/dev/null
+"$stage3" lint --identity "$repo_dir/compiler/testdata/selfhost_lang_parity.mko" >/dev/null
+"$stage3" fmt --check "$repo_dir/compiler/testdata/selfhost_lang_parity.mko" >/dev/null
+"$stage3" doc "$repo_dir/compiler/testdata/selfhost_lang_parity.mko" -o /tmp/makoc-doc-gate.md >/dev/null
+rm -f /tmp/makoc-doc-gate.md /tmp/makoc-pkg-gate.toml
+"$stage3" pkg init gateapp /tmp/makoc-pkg-gate.toml >/dev/null
+"$stage3" pkg check /tmp/makoc-pkg-gate.toml >/dev/null
+rm -f /tmp/makoc-pkg-gate.toml
+"$stage3" prove "$repo_dir/examples/testing/contracts_test.mko" >/dev/null
+printf 'fn bad() requires false {}\n' > /tmp/makoc-bad-prove.mko
+if "$stage3" prove /tmp/makoc-bad-prove.mko >/dev/null 2>&1; then
+  echo "selfhost bootstrap gate: makoc prove unexpectedly accepted requires false" >&2
+  exit 1
+fi
+rm -f /tmp/makoc-bad-prove.mko
+
+# General CFG-aware heap drop stress check under AddressSanitizer (0 double-free / 0 UAF)
+cat << 'EOF' > /tmp/makoc-drop-stress.mko
+fn work(n: int) -> int {
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        let mut xs = make([]int, 0, 16)
+        xs = append(xs, i)
+        xs = append(xs, i + 1)
+        let mut m = make(map[int]int)
+        m[1] = xs[0] + xs[1]
+        let sb = str_builder()
+        builder_write(sb, "v=")
+        let num = format_int(m[1])
+        builder_write(sb, num)
+        let mut s = builder_string(sb)
+        s = s + "!"
+        total = total + len(s)
+        if i == n - 1 { return total }
+        i = i + 1
+    }
+    return total
+}
+fn main() { print_int(work(500)) }
+EOF
+"$stage3" build /tmp/makoc-drop-stress.mko --emit-obj /tmp/makoc-drop-stress.o >/dev/null
+cc -O2 -fsanitize=address -pthread /tmp/makoc-drop-stress.o "$repo_dir/runtime/selfhost_rt.c" -o /tmp/makoc-drop-stress-asan
+if [[ "$(/tmp/makoc-drop-stress-asan)" != "2945" ]]; then
+  echo "selfhost bootstrap gate: ASan CFG drop stress output mismatch" >&2
+  exit 1
+fi
+rm -f /tmp/makoc-drop-stress.mko /tmp/makoc-drop-stress.o /tmp/makoc-drop-stress-asan
+
+# Verify all 8 kernels of examples/bench/micro.mko build and execute with exact checksums on Stage 3
+micro_s3_exe="/tmp/makoc-micro-s3"
+"$stage3" build "$repo_dir/examples/bench/micro.mko" --rt "$rt_obj" -o "$micro_s3_exe" >/dev/null
+micro_out="$("$micro_s3_exe" 2>&1)"
+for expected_ck in 4160200 1000000000000 100000 2499950000 188890 1249975000 200000 43000000; do
+  if [[ "$micro_out" != *"$expected_ck"* ]]; then
+    echo "selfhost bootstrap gate: bench/micro.mko missing expected checksum $expected_ck" >&2
+    exit 1
+  fi
+done
+
+# Path-sensitive NLL negative `hold` use-after-move checks in Stage 3
+for bad_hold in \
+  "$repo_dir/compiler/testdata/selfhost_bad_hold_move.mko" \
+  "$repo_dir/examples/bad/hold_use_after_move.mko" \
+  "$repo_dir/examples/bad/hold_if_else_after.mko" \
+  "$repo_dir/examples/bad/hold_loop_carried.mko"
+do
+  if bad_hold_out="$("$stage3" check "$bad_hold" 2>&1)"; then
+    echo "selfhost bootstrap gate: stage3 unexpectedly accepted moved hold value in $bad_hold" >&2
+    exit 1
+  fi
+  if [[ "$bad_hold_out" != *"use of moved hold value"* ]]; then
+    echo "selfhost bootstrap gate: unexpected stage3 hold diagnostic for $bad_hold: $bad_hold_out" >&2
+    exit 1
+  fi
+done
+
+# Cross-target ELF64 (Linux ARM64, Linux x86_64) & PE/COFF (Windows x86_64) full-compiler object emission
+MAKO_HOST_OVERRIDE_OS=linux MAKO_HOST_OVERRIDE_ARCH=arm64 "$stage3" build "$repo_dir/compiler/main.mko" --emit-obj /tmp/makoc-elf-arm64.o >/dev/null
+MAKO_HOST_OVERRIDE_OS=linux MAKO_HOST_OVERRIDE_ARCH=x86_64 "$stage3" build "$repo_dir/compiler/main.mko" --emit-obj /tmp/makoc-elf-x64.o >/dev/null
+MAKO_HOST_OVERRIDE_OS=windows MAKO_HOST_OVERRIDE_ARCH=x86_64 "$stage3" build "$repo_dir/compiler/main.mko" --emit-obj /tmp/makoc-win64.obj >/dev/null
+
+echo "selfhost frontend + 3-stage bootstrap fixed-point + full-language parity gate: ok"

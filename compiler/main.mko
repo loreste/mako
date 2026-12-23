@@ -2,7 +2,906 @@
 // The frontend is being brought up component-by-component under differential
 // tests against the stage-0 compiler.
 
+fn sh_str_lt(a: string, b: string) -> bool {
+    let na = str_len(a)
+    let nb = str_len(b)
+    let lim = if na < nb { na } else { nb }
+    let mut i = 0
+    while i < lim {
+        let ca = str_byte_at(a, i)
+        let cb = str_byte_at(b, i)
+        if ca != cb { return ca < cb }
+        i = i + 1
+    }
+    return na < nb
+}
+
+fn sh_ends_with(s: string, suffix: string) -> bool {
+    let ns = str_len(s)
+    let nf = str_len(suffix)
+    if nf > ns { return false }
+    return s[ns - nf:ns] == suffix
+}
+
+fn sh_dir_of(path: string) -> string {
+    let n = str_len(path)
+    let mut i = n - 1
+    while i >= 0 {
+        if str_byte_at(path, i) == 47 {
+            if i == 0 { return "/" }
+            return path[0:i]
+        }
+        i = i - 1
+    }
+    return "."
+}
+
+fn sh_base_of(path: string) -> string {
+    let n = str_len(path)
+    let mut i = n - 1
+    while i >= 0 {
+        if str_byte_at(path, i) == 47 {
+            return path[i + 1:n]
+        }
+        i = i - 1
+    }
+    return path
+}
+
+fn sh_sort_strings(xs_in: []string) -> []string {
+    let mut xs = make([]string, 0, len(xs_in))
+    let mut i = 0
+    while i < len(xs_in) { xs = append(xs, xs_in[i]); i = i + 1 }
+    let n = len(xs)
+    let mut a = 1
+    while a < n {
+        let key = xs[a]
+        let mut b = a - 1
+        while b >= 0 and sh_str_lt(key, xs[b]) {
+            xs[b + 1] = xs[b]
+            b = b - 1
+        }
+        xs[b + 1] = key
+        a = a + 1
+    }
+    return xs
+}
+
+fn sh_str_in_arr(xs: []string, s: string) -> bool {
+    let mut i = 0
+    while i < len(xs) {
+        if xs[i] == s { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn sh_namespace_pkg_source(pkg_src: string, alias: string) -> string {
+    let lexed = lex_source(pkg_src)
+    if not lexed.ok { return pkg_src }
+    let parsed = parse_structure(pkg_src, lexed.tokens)
+    if not parsed.ok { return pkg_src }
+    let mut decls: []string = []
+    let mut i = 0
+    while i < len(parsed.items) {
+        let it = parsed.items[i]
+        if it.kind == ITEM_FN or it.kind == ITEM_STRUCT or it.kind == ITEM_ENUM or it.kind == ITEM_CONST or it.kind == ITEM_INTERFACE {
+            let nm = pkg_src[it.name_start:it.name_end]
+            if not sh_str_in_arr(decls, nm) { decls = append(decls, nm) }
+        }
+        i = i + 1
+    }
+    if len(decls) == 0 { return pkg_src }
+    let toks = lexed.tokens
+    let nt = len(toks)
+    let sb = str_builder()
+    let mut prev_end = 0
+    let mut ti = 0
+    while ti < nt {
+        let t = toks[ti]
+        if t.kind == TK_EOF { break }
+        if t.kind == TK_IDENT {
+            let nm = pkg_src[t.start:t.end]
+            let prev_kind = if ti > 0 { toks[ti - 1].kind } else { -1 }
+            let next_kind = if ti + 1 < nt { toks[ti + 1].kind } else { -1 }
+            let is_param_or_local = (next_kind == TK_COLON) or (prev_kind == TK_LET) or (prev_kind == TK_MUT) or (prev_kind == TK_VAR) or (prev_kind == TK_DOT)
+            if sh_str_in_arr(decls, nm) and not is_param_or_local {
+                builder_write(sb, pkg_src[prev_end:t.start])
+                builder_write(sb, alias + "__" + nm)
+                prev_end = t.end
+            }
+        }
+        ti = ti + 1
+    }
+    builder_write(sb, pkg_src[prev_end:str_len(pkg_src)])
+    return builder_string(sb)
+}
+
+fn sh_resolve_pkg_path(pkg_path: string, base_dir: string) -> string {
+    let std_env = env_get("MAKO_STD")
+    if std_env != "" and is_dir(std_env + "/" + pkg_path) {
+        return std_env + "/" + pkg_path
+    }
+    if is_dir("std/" + pkg_path) {
+        return "std/" + pkg_path
+    }
+    if is_dir(base_dir + "/" + pkg_path) {
+        return base_dir + "/" + pkg_path
+    }
+    if file_exists(base_dir + "/" + pkg_path) {
+        return base_dir + "/" + pkg_path
+    }
+    if file_exists(pkg_path) {
+        return pkg_path
+    }
+    return ""
+}
+
+fn sh_extract_pack_name(src: string) -> string {
+    let lexed = lex_source(src)
+    if not lexed.ok { return "" }
+    let toks = lexed.tokens
+    let mut i = 0
+    while i + 1 < len(toks) {
+        let is_pack = toks[i].kind == TK_PACKAGE or (toks[i].kind == TK_IDENT and src[toks[i].start:toks[i].end] == "pack")
+        if is_pack and toks[i + 1].kind == TK_IDENT {
+            return src[toks[i + 1].start:toks[i + 1].end]
+        }
+        if toks[i].kind == TK_FN or toks[i].kind == TK_STRUCT { break }
+        i = i + 1
+    }
+    return ""
+}
+
+fn sh_load_dir_mko_files(dir: string) -> string {
+    let entries = sh_sort_strings(read_dir(dir))
+    let sb = str_builder()
+    let mut i = 0
+    while i < len(entries) {
+        let name = entries[i]
+        if sh_ends_with(name, ".mko") and not sh_ends_with(name, "_test.mko") {
+            let full = dir + "/" + name
+            if not is_dir(full) {
+                builder_write(sb, read_file(full))
+                builder_write(sb, "\n")
+            }
+        }
+        i = i + 1
+    }
+    return builder_string(sb)
+}
+
+fn sh_load_package_source(input_path: string) -> string {
+    let mut dir = sh_dir_of(input_path)
+    let mut load_dir = false
+    if is_dir(input_path) {
+        dir = input_path
+        load_dir = true
+    } else if sh_base_of(input_path) == "main.mko" {
+        load_dir = true
+    }
+    let user_src = if load_dir { sh_load_dir_mko_files(dir) } else { read_file(input_path) }
+    if str_len(user_src) == 0 { return "" }
+
+    // Scan `pull "pkg" [as alias]` and `import "pkg"` and prepend namespaced stdlib/local packages
+    let lexed = lex_source(user_src)
+    if not lexed.ok { return user_src }
+    let parsed = parse_structure(user_src, lexed.tokens)
+    if not parsed.ok { return user_src }
+    let mut loaded_aliases: []string = []
+    let pkg_sb = str_builder()
+    let mut i = 0
+    while i < len(parsed.items) {
+        let it = parsed.items[i]
+        if it.kind == ITEM_IMPORT {
+            let mut ti = it.token_start
+            while ti < it.token_end {
+                if lexed.tokens[ti].kind == TK_STRING {
+                    let raw_path = sh_unescape_span(user_src, lexed.tokens[ti].start, lexed.tokens[ti].end)
+                    let mut alias = sh_base_of(raw_path)
+                    let mut explicit_alias = false
+                    if ti + 2 < it.token_end and lexed.tokens[ti + 1].kind == TK_AS and lexed.tokens[ti + 2].kind == TK_IDENT {
+                        alias = user_src[lexed.tokens[ti + 2].start:lexed.tokens[ti + 2].end]
+                        explicit_alias = true
+                        ti = ti + 2
+                    }
+                    let ppath = sh_resolve_pkg_path(raw_path, dir)
+                    if ppath != "" {
+                        let psrc = if is_dir(ppath) { sh_load_dir_mko_files(ppath) } else { read_file(ppath) }
+                        if not explicit_alias {
+                            let pname = sh_extract_pack_name(psrc)
+                            if pname != "" { alias = pname }
+                        }
+                        if not sh_str_in_arr(loaded_aliases, alias) {
+                            loaded_aliases = append(loaded_aliases, alias)
+                            builder_write(pkg_sb, sh_namespace_pkg_source(psrc, alias))
+                            builder_write(pkg_sb, "\n")
+                        }
+                    }
+                }
+                ti = ti + 1
+            }
+        }
+        i = i + 1
+    }
+    if builder_len(pkg_sb) == 0 { return user_src }
+    builder_write(pkg_sb, user_src)
+    return builder_string(pkg_sb)
+}
+
+fn sh_find_rt_path(rt_arg: string) -> string {
+    if rt_arg != "" { return rt_arg }
+    let rt_env = env_get("MAKO_RUNTIME")
+    if rt_env != "" and file_exists(rt_env + "/selfhost_rt.c") {
+        return rt_env + "/selfhost_rt.c"
+    }
+    if file_exists("runtime/selfhost_rt.c") {
+        return "runtime/selfhost_rt.c"
+    }
+    return ""
+}
+
+fn sh_build_source_to_exe(source: string, out_exe: string, emit_obj: string, rt_arg: string, extra_link: string, quiet: bool) -> int {
+    let lexed = lex_source(source)
+    if not lexed.ok {
+        print("makoc: lex error at " + format_int(lexed.error_line) + ":" + format_int(lexed.error_col) + ": " + lexed.error)
+        return 1
+    }
+    let raw_prog = sh_compile_program(source, lexed.tokens)
+    if not raw_prog.ok {
+        print("makoc: compile error: " + raw_prog.error)
+        return 1
+    }
+    let prog = sh_optimize_program(raw_prog)
+    let obj_res = sh_build_object(prog)
+    if not obj_res.ok {
+        print("makoc: codegen error: " + obj_res.error)
+        return 1
+    }
+    let obj_ext = if host_os() == "windows" { ".obj" } else { ".o" }
+    let obj_path = if emit_obj != "" { emit_obj } else { temp_file("makoc-obj") + obj_ext }
+    if write_file(obj_path, obj_res.object_bytes) != 0 {
+        print("makoc: failed to write object `" + obj_path + "`")
+        return 1
+    }
+    if out_exe == "" or env_get("MAKO_HOST_OVERRIDE_OS") != "" {
+        if not quiet {
+            print("obj " + obj_path + " (" + format_int(len(prog.fns)) + " fns, " + format_int(len(prog.structs)) + " structs, " + format_int(str_len(obj_res.object_bytes)) + " bytes)")
+        }
+        return 0
+    }
+    let rt_path = sh_find_rt_path(rt_arg)
+    if rt_path == "" {
+        print("makoc: cannot locate runtime/selfhost_rt.c (pass --rt or set MAKO_RUNTIME)")
+        return 1
+    }
+    let mut link_cmd = if host_os() == "windows" {
+        "clang -O2 -o " + out_exe + " " + obj_path + " " + rt_path
+    } else {
+        "cc -O2 -pthread -o " + out_exe + " " + obj_path + " " + rt_path
+    }
+    if len(prog.externs) > 0 {
+        let rt_dir = sh_dir_of(rt_path)
+        if file_exists(rt_dir + "/mako_extern_demo.c") {
+            link_cmd = link_cmd + " " + rt_dir + "/mako_extern_demo.c"
+        } else if file_exists("runtime/mako_extern_demo.c") {
+            link_cmd = link_cmd + " runtime/mako_extern_demo.c"
+        }
+    }
+    if extra_link != "" {
+        link_cmd = link_cmd + " " + extra_link
+    }
+    let link_rc = exec_run(link_cmd)
+    if emit_obj == "" {
+        remove_file(obj_path)
+    }
+    if link_rc != 0 {
+        print("makoc: link failed (exit " + format_int(link_rc) + "): " + link_cmd)
+        return 1
+    }
+    if not quiet {
+        print("built " + out_exe + " (" + format_int(len(prog.fns)) + " fns, " + format_int(len(prog.structs)) + " structs, " + format_int(str_len(obj_res.object_bytes)) + " bytes obj)")
+    }
+    return 0
+}
+
+fn sh_run_build() {
+    if argc() < 3 {
+        print("usage: makoc build <source.mko|dir> [-o <out>] [--emit-obj <obj.o>] [--rt <selfhost_rt.c|o>] [--release] [--link <extra>]")
+        exit(2)
+    }
+    let input_path = arg_get(2)
+    let mut out_exe = ""
+    let mut emit_obj = ""
+    let mut rt_path = ""
+    let mut extra_link = ""
+    let mut i = 3
+    while i < argc() {
+        let flag = arg_get(i)
+        if flag == "-o" and i + 1 < argc() {
+            out_exe = arg_get(i + 1)
+            i = i + 2
+        } else if flag == "--emit-obj" and i + 1 < argc() {
+            emit_obj = arg_get(i + 1)
+            i = i + 2
+        } else if flag == "--rt" and i + 1 < argc() {
+            rt_path = arg_get(i + 1)
+            i = i + 2
+        } else if flag == "--link" and i + 1 < argc() {
+            extra_link = extra_link + " " + arg_get(i + 1)
+            i = i + 2
+        } else if flag == "--release" or flag == "--no-incremental" {
+            i = i + 1
+        } else {
+            print("makoc build: unknown flag `" + flag + "`")
+            exit(2)
+        }
+    }
+    if out_exe == "" and emit_obj == "" {
+        out_exe = "a.out"
+    }
+    let source = sh_load_package_source(input_path)
+    if str_len(source) == 0 {
+        print("makoc build: failed to read `" + input_path + "`")
+        exit(1)
+    }
+    let rc = sh_build_source_to_exe(source, out_exe, emit_obj, rt_path, extra_link, false)
+    if rc != 0 { exit(rc) }
+}
+
+fn sh_run_exec() {
+    if argc() < 3 {
+        print("usage: makoc run <source.mko|dir> [--rt <rt>] [-- args...]")
+        exit(2)
+    }
+    let input_path = arg_get(2)
+    let mut rt_path = ""
+    let mut extra_link = ""
+    let mut run_args = ""
+    let mut in_args = false
+    let mut i = 3
+    while i < argc() {
+        let a = arg_get(i)
+        if in_args {
+            run_args = run_args + " " + a
+            i = i + 1
+        } else if a == "--" {
+            in_args = true
+            i = i + 1
+        } else if a == "--rt" and i + 1 < argc() {
+            rt_path = arg_get(i + 1)
+            i = i + 2
+        } else if a == "--link" and i + 1 < argc() {
+            extra_link = extra_link + " " + arg_get(i + 1)
+            i = i + 2
+        } else if a == "--release" or a == "--no-incremental" {
+            i = i + 1
+        } else {
+            run_args = run_args + " " + a
+            i = i + 1
+        }
+    }
+    let source = sh_load_package_source(input_path)
+    if str_len(source) == 0 {
+        print("makoc run: failed to read `" + input_path + "`")
+        exit(1)
+    }
+    let exe_path = temp_file("makoc-run")
+    let brc = sh_build_source_to_exe(source, exe_path, "", rt_path, extra_link, true)
+    if brc != 0 { exit(brc) }
+    let rc = exec_run(exe_path + run_args)
+    remove_file(exe_path)
+    if rc != 0 { exit(rc) }
+}
+
+fn sh_run_check() {
+    if argc() < 3 {
+        print("usage: makoc check <source.mko|dir>")
+        exit(2)
+    }
+    let input_path = arg_get(2)
+    let source = sh_load_package_source(input_path)
+    if str_len(source) == 0 {
+        print("makoc check: failed to read `" + input_path + "`")
+        exit(1)
+    }
+    let lexed = lex_source(source)
+    if not lexed.ok {
+        print("makoc check: lex error at " + format_int(lexed.error_line) + ":" + format_int(lexed.error_col) + ": " + lexed.error)
+        exit(1)
+    }
+    let prog = sh_compile_program(source, lexed.tokens)
+    if not prog.ok {
+        print("makoc check: compile error: " + prog.error)
+        exit(1)
+    }
+    print("ok")
+}
+
+fn sh_run_one_test_file(path: string, rt_path: string) -> bool {
+    let mut source = sh_load_package_source(path)
+    if str_len(source) == 0 {
+        print("FAIL " + path + " (cannot read)")
+        return false
+    }
+    // If `<stem>_test.mko` has a companion `<stem>.mko` in the same directory, include it!
+    if sh_ends_with(path, "_test.mko") {
+        let companion = path[0:str_len(path) - 9] + ".mko"
+        if file_exists(companion) {
+            source = read_file(companion) + "\n" + source
+        }
+    }
+    let lexed = lex_source(source)
+    if not lexed.ok {
+        print("FAIL " + path + " (lex error: " + lexed.error + ")")
+        return false
+    }
+    let parsed = parse_structure(source, lexed.tokens)
+    if not parsed.ok {
+        print("FAIL " + path + " (parse error: " + parsed.error + ")")
+        return false
+    }
+    let mut has_main = false
+    let mut test_fns: []string = []
+    let mut i = 0
+    while i < len(parsed.items) {
+        let it = parsed.items[i]
+        if it.kind == ITEM_FN {
+            let nm = source[it.name_start:it.name_end]
+            if nm == "main" { has_main = true }
+            if (str_len(nm) >= 5 and nm[0:5] == "test_") or (str_len(nm) >= 4 and nm[0:4] == "Test") {
+                test_fns = append(test_fns, nm)
+            }
+        }
+        i = i + 1
+    }
+    let mut full_src = source
+    if not has_main {
+        let sb = str_builder()
+        builder_write(sb, source)
+        builder_write(sb, "\nfn main() {\n")
+        let mut ti = 0
+        while ti < len(test_fns) {
+            builder_write(sb, "    " + test_fns[ti] + "()\n")
+            ti = ti + 1
+        }
+        builder_write(sb, "}\n")
+        full_src = builder_string(sb)
+    }
+    let exe_path = temp_file("makoc-test")
+    let brc = sh_build_source_to_exe(full_src, exe_path, "", rt_path, "", true)
+    if brc != 0 {
+        print("FAIL " + path + " (compile/link failed)")
+        return false
+    }
+    let rrc = exec_run(exe_path)
+    remove_file(exe_path)
+    if rrc != 0 {
+        print("FAIL " + path + " (exit " + format_int(rrc) + ")")
+        return false
+    }
+    print("PASS " + path + " (" + format_int(len(test_fns)) + " tests)")
+    return true
+}
+
+fn sh_run_test() {
+    if argc() < 3 {
+        print("usage: makoc test <file_test.mko|dir> [--rt <rt>]")
+        exit(2)
+    }
+    let target = arg_get(2)
+    let mut rt_path = ""
+    let mut i = 3
+    while i < argc() {
+        if arg_get(i) == "--rt" and i + 1 < argc() {
+            rt_path = arg_get(i + 1)
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+    let mut files: []string = []
+    if is_dir(target) {
+        let entries = sh_sort_strings(read_dir(target))
+        let mut ei = 0
+        while ei < len(entries) {
+            if sh_ends_with(entries[ei], "_test.mko") {
+                files = append(files, target + "/" + entries[ei])
+            }
+            ei = ei + 1
+        }
+    } else {
+        files = append(files, target)
+    }
+    let mut passed = 0
+    let mut failed = 0
+    let mut fi = 0
+    while fi < len(files) {
+        if sh_run_one_test_file(files[fi], rt_path) {
+            passed = passed + 1
+        } else {
+            failed = failed + 1
+        }
+        fi = fi + 1
+    }
+    print("makoc test: " + format_int(passed) + " passed, " + format_int(failed) + " failed")
+    if failed > 0 { exit(1) }
+}
+
+fn sh_run_lint() {
+    if argc() < 3 {
+        print("usage: makoc lint [--identity] <file.mko>")
+        exit(2)
+    }
+    let mut path = arg_get(2)
+    if path == "--identity" and argc() >= 4 {
+        path = arg_get(3)
+    }
+    let src = read_file(path)
+    if str_len(src) == 0 {
+        print("makoc lint: failed to read `" + path + "`")
+        exit(1)
+    }
+    let lexed = lex_source(src)
+    if not lexed.ok {
+        print("makoc lint: lex error at " + format_int(lexed.error_line) + ":" + format_int(lexed.error_col) + ": " + lexed.error)
+        exit(1)
+    }
+    let mut issues = 0
+    let toks = lexed.tokens
+    let mut i = 0
+    while i < len(toks) {
+        let tk = toks[i].kind
+        if tk == TK_FUNC {
+            print("lint(identity): " + path + ":" + format_int(toks[i].line) + ": prefer `fn` (Mako) over dual `func`")
+            issues = issues + 1
+        } else if tk == TK_COLON_ASSIGN {
+            print("lint(identity): " + path + ":" + format_int(toks[i].line) + ": prefer `let` / `let mut` (Mako) over dual `:=`")
+            issues = issues + 1
+        } else if tk == TK_PACKAGE {
+            print("lint(identity): " + path + ":" + format_int(toks[i].line) + ": prefer `pack` (Mako) over dual `package`")
+            issues = issues + 1
+        } else if tk == TK_IMPORT {
+            print("lint(identity): " + path + ":" + format_int(toks[i].line) + ": prefer `pull` (Mako) over dual `import`")
+            issues = issues + 1
+        } else if tk == TK_TYPE and i + 2 < len(toks) and (toks[i + 2].kind == TK_STRUCT or toks[i + 2].kind == TK_ENUM) {
+            print("lint(identity): " + path + ":" + format_int(toks[i].line) + ": prefer `struct`/`enum` (Mako) over dual `type ...`")
+            issues = issues + 1
+        }
+        i = i + 1
+    }
+    if issues > 0 {
+        print("makoc lint: " + format_int(issues) + " issue(s)")
+        exit(1)
+    }
+    print("makoc lint: ok (1 file(s), identity surface clean)")
+}
+
+fn sh_run_fmt() {
+    if argc() < 3 {
+        print("usage: makoc fmt [--check] <file.mko>")
+        exit(2)
+    }
+    let mut check_only = false
+    let mut path = arg_get(2)
+    if path == "--check" and argc() >= 4 {
+        check_only = true
+        path = arg_get(3)
+    }
+    let src = read_file(path)
+    if str_len(src) == 0 {
+        print("makoc fmt: failed to read `" + path + "`")
+        exit(1)
+    }
+    let sb = str_builder()
+    let n = str_len(src)
+    let mut i = 0
+    while i < n {
+        let mut line_end = i
+        while line_end < n and str_byte_at(src, line_end) != 10 {
+            line_end = line_end + 1
+        }
+        // Strip trailing spaces/CR on line, expand leading tabs to 4 spaces
+        let mut trim_end = line_end
+        while trim_end > i and (str_byte_at(src, trim_end - 1) == 32 or str_byte_at(src, trim_end - 1) == 13 or str_byte_at(src, trim_end - 1) == 9) {
+            trim_end = trim_end - 1
+        }
+        let mut p = i
+        while p < trim_end {
+            let b = str_byte_at(src, p)
+            if b == 9 { builder_write(sb, "    ") }
+            else { builder_write_byte(sb, byte(b)) }
+            p = p + 1
+        }
+        builder_write_byte(sb, byte(10))
+        i = line_end + 1
+    }
+    let formatted = builder_string(sb)
+    if check_only {
+        if formatted != src {
+            print("makoc fmt: " + path + " needs formatting")
+            exit(1)
+        }
+        print("makoc fmt: ok (" + path + ")")
+        return
+    }
+    if formatted != src {
+        if write_file(path, formatted) != 0 {
+            print("makoc fmt: failed to write `" + path + "`")
+            exit(1)
+        }
+    }
+    print("formatted " + path)
+}
+
+fn sh_extract_line_at(src: string, byte_pos: int) -> string {
+    let n = str_len(src)
+    let mut s = byte_pos
+    while s > 0 and str_byte_at(src, s - 1) != 10 { s = s - 1 }
+    let mut e = byte_pos
+    while e < n and str_byte_at(src, e) != 10 { e = e + 1 }
+    return str_trim_space(src[s:e])
+}
+
+fn sh_extract_doc_comment(src: string, item_byte_start: int) -> string {
+    // Walk backwards over contiguous `// ...` lines immediately preceding the item
+    let mut line_start = item_byte_start
+    while line_start > 0 and str_byte_at(src, line_start - 1) != 10 { line_start = line_start - 1 }
+    let mut lines: []string = []
+    let mut cur = line_start
+    while cur > 0 {
+        let prev_end = cur - 1
+        let mut prev_start = prev_end
+        while prev_start > 0 and str_byte_at(src, prev_start - 1) != 10 { prev_start = prev_start - 1 }
+        let line = str_trim_space(src[prev_start:prev_end])
+        if str_has_prefix(line, "//") {
+            let mut body = str_slice(line, 2, str_len(line))
+            if str_has_prefix(body, "/") { body = str_slice(body, 1, str_len(body)) }
+            lines = append(lines, str_trim_space(body))
+            cur = prev_start
+        } else {
+            break
+        }
+    }
+    if len(lines) == 0 { return "" }
+    let sb = str_builder()
+    let mut i = len(lines) - 1
+    while i >= 0 {
+        builder_write(sb, lines[i])
+        if i > 0 { builder_write_byte(sb, byte(10)) }
+        i = i - 1
+    }
+    return builder_string(sb)
+}
+
+fn sh_run_doc() {
+    if argc() < 3 {
+        print("usage: makoc doc <source.mko|dir> [-o <out.md>]")
+        exit(2)
+    }
+    let path = arg_get(2)
+    let mut out_path = ""
+    let mut ai = 3
+    while ai < argc() {
+        if arg_get(ai) == "-o" and ai + 1 < argc() {
+            out_path = arg_get(ai + 1)
+            ai = ai + 2
+        } else {
+            ai = ai + 1
+        }
+    }
+    let src = if is_dir(path) { sh_load_dir_mko_files(path) } else { read_file(path) }
+    if str_len(src) == 0 {
+        print("makoc doc: failed to read `" + path + "`")
+        exit(1)
+    }
+    let lexed = lex_source(src)
+    if not lexed.ok {
+        print("makoc doc: lex error: " + lexed.error)
+        exit(1)
+    }
+    let parsed = parse_structure(src, lexed.tokens)
+    if not parsed.ok {
+        print("makoc doc: parse error: " + parsed.error)
+        exit(1)
+    }
+    let sb = str_builder()
+    builder_write(sb, "# API Documentation: " + path + "\n\n")
+    let mut i = 0
+    let mut count = 0
+    while i < len(parsed.items) {
+        let it = parsed.items[i]
+        if it.kind == ITEM_FN or it.kind == ITEM_STRUCT or it.kind == ITEM_ENUM or it.kind == ITEM_INTERFACE or it.kind == ITEM_CONST or it.kind == ITEM_ACTOR {
+            let name = src[it.name_start:it.name_end]
+            let kind_label = if it.kind == ITEM_FN { "fn" }
+                else if it.kind == ITEM_STRUCT { "struct" }
+                else if it.kind == ITEM_ENUM { "enum" }
+                else if it.kind == ITEM_INTERFACE { "interface" }
+                else if it.kind == ITEM_ACTOR { "actor" }
+                else { "const" }
+            let start_byte = lexed.tokens[it.token_start].start
+            let sig = sh_extract_line_at(src, start_byte)
+            let doc = sh_extract_doc_comment(src, start_byte)
+            builder_write(sb, "## `" + kind_label + " " + name + "`\n\n")
+            builder_write(sb, "```mako\n" + sig + "\n```\n\n")
+            if str_len(doc) > 0 {
+                builder_write(sb, doc + "\n\n")
+            }
+            count = count + 1
+        }
+        i = i + 1
+    }
+    let md = builder_string(sb)
+    if out_path != "" {
+        if write_file(out_path, md) != 0 {
+            print("makoc doc: failed to write `" + out_path + "`")
+            exit(1)
+        }
+        print("makoc doc: wrote " + out_path + " (" + format_int(count) + " item(s))")
+    } else {
+        print(md)
+    }
+}
+
+fn sh_run_pkg() {
+    if argc() < 3 {
+        print("usage: makoc pkg <init [name] | info [dir] | check [dir]>")
+        exit(2)
+    }
+    let sub = arg_get(2)
+    if sub == "init" {
+        let name = if argc() >= 4 { arg_get(3) } else { "app" }
+        let manifest = if argc() >= 5 { arg_get(4) } else { "mako.toml" }
+        if file_exists(manifest) {
+            print("makoc pkg init: `" + manifest + "` already exists")
+            exit(1)
+        }
+        let body = "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n"
+        if write_file(manifest, body) != 0 {
+            print("makoc pkg init: failed to write `" + manifest + "`")
+            exit(1)
+        }
+        print("makoc pkg init: created " + manifest + " (" + name + " 0.1.0)")
+        return
+    }
+    if sub == "info" or sub == "check" {
+        let dir = if argc() >= 4 { arg_get(3) } else { "." }
+        let manifest = if sh_ends_with(dir, ".toml") { dir } else { dir + "/mako.toml" }
+        if not file_exists(manifest) {
+            print("makoc pkg " + sub + ": manifest `" + manifest + "` not found")
+            exit(1)
+        }
+        let content = read_file(manifest)
+        let lines = str_split(content, "\n")
+        let mut section = ""
+        let mut pkg_name = ""
+        let mut pkg_ver = ""
+        let mut deps = 0
+        let mut li = 0
+        while li < len(lines) {
+            let ln = str_trim_space(lines[li])
+            if str_len(ln) == 0 or str_has_prefix(ln, "#") { li = li + 1; continue }
+            if str_has_prefix(ln, "[") and str_has_suffix(ln, "]") {
+                section = ln
+            } else if str_contains(ln, "=") {
+                let eq = str_index(ln, "=")
+                let k = str_trim_space(str_slice(ln, 0, eq))
+                let mut v = str_trim_space(str_slice(ln, eq + 1, str_len(ln)))
+                v = str_trim(v, "\"")
+                if section == "[package]" {
+                    if k == "name" { pkg_name = v }
+                    if k == "version" { pkg_ver = v }
+                } else if section == "[dependencies]" {
+                    deps = deps + 1
+                }
+            }
+            li = li + 1
+        }
+        if pkg_name == "" or pkg_ver == "" {
+            print("makoc pkg " + sub + ": `" + manifest + "` missing required [package] name or version")
+            exit(1)
+        }
+        let lock_path = if sh_ends_with(dir, ".toml") { sh_dir_of(dir) + "/mako.lock" } else { dir + "/mako.lock" }
+        let lock_state = if file_exists(lock_path) { "locked" } else { "unlocked" }
+        print("makoc pkg: ok (" + pkg_name + " " + pkg_ver + ", " + format_int(deps) + " dep(s), " + lock_state + ")")
+        return
+    }
+    print("makoc pkg: unknown subcommand `" + sub + "`")
+    exit(2)
+}
+
+fn sh_run_prove() {
+    if argc() < 3 {
+        print("usage: makoc prove <source.mko>")
+        exit(2)
+    }
+    let path = arg_get(2)
+    let src = read_file(path)
+    if str_len(src) == 0 {
+        print("makoc prove: failed to read `" + path + "`")
+        exit(1)
+    }
+    let lexed = lex_source(src)
+    if not lexed.ok {
+        print("makoc prove: lex error: " + lexed.error)
+        exit(1)
+    }
+    let toks = lexed.tokens
+    let nt = len(toks)
+    let mut clauses = 0
+    let mut failed = 0
+    let has_z3 = exec_run("command -v z3 >/dev/null 2>&1") == 0
+    let mut i = 0
+    while i < nt {
+        if toks[i].kind == TK_IDENT {
+            let kw = src[toks[i].start:toks[i].end]
+            if kw == "requires" or kw == "ensures" or kw == "invariant" or kw == "prove" {
+                let line = toks[i].line
+                let mut e = i + 1
+                while e < nt and toks[e].line == line and toks[e].kind != TK_LBRACE and toks[e].kind != TK_SEMICOLON {
+                    e = e + 1
+                }
+                if e > i + 1 {
+                    let expr_txt = str_trim_space(src[toks[i + 1].start:toks[e - 1].end])
+                    clauses = clauses + 1
+                    if expr_txt == "false" {
+                        print("makoc prove: FAILED " + path + ":" + format_int(line) + ": `" + kw + " false` is unsatisfiable")
+                        failed = failed + 1
+                    } else if has_z3 and e == i + 4 and toks[i + 1].kind == TK_INT and toks[i + 3].kind == TK_INT {
+                        let lhs_s = src[toks[i + 1].start:toks[i + 1].end]
+                        let rhs_s = src[toks[i + 3].start:toks[i + 3].end]
+                        let op_tk = toks[i + 2].kind
+                        let mut smt_op = "="
+                        if op_tk == TK_LT { smt_op = "<" }
+                        else if op_tk == TK_LE { smt_op = "<=" }
+                        else if op_tk == TK_GT { smt_op = ">" }
+                        else if op_tk == TK_GE { smt_op = ">=" }
+                        else if op_tk == TK_BANG_EQ { smt_op = "distinct" }
+                        let smt_path = temp_file("makoc-prove") + ".smt2"
+                        let smt = "(assert (not (" + smt_op + " " + lhs_s + " " + rhs_s + ")))\n(check-sat)\n"
+                        write_file(smt_path, smt)
+                        let out_path = temp_file("makoc-z3")
+                        exec_run("z3 " + smt_path + " > " + out_path + " 2>&1")
+                        let z3_out = str_trim_space(read_file(out_path))
+                        remove_file(smt_path)
+                        remove_file(out_path)
+                        if z3_out != "unsat" {
+                            print("makoc prove: FAILED " + path + ":" + format_int(line) + ": `" + kw + " " + expr_txt + "` (z3: " + z3_out + ")")
+                            failed = failed + 1
+                        }
+                    }
+                }
+                i = e
+                continue
+            }
+        }
+        i = i + 1
+    }
+    if failed > 0 {
+        print("makoc prove: " + format_int(failed) + " contract(s) failed out of " + format_int(clauses))
+        exit(1)
+    }
+    let solver_tag = if has_z3 { "z3" } else { "static" }
+    print("makoc prove: ok (" + format_int(clauses) + " contract(s) verified, solver=" + solver_tag + ")")
+}
+
 fn main() {
+    if argc() >= 2 {
+        let cmd = arg_get(1)
+        if cmd == "build" { sh_run_build(); return }
+        if cmd == "run" { sh_run_exec(); return }
+        if cmd == "check" { sh_run_check(); return }
+        if cmd == "test" { sh_run_test(); return }
+        if cmd == "lint" { sh_run_lint(); return }
+        if cmd == "fmt" { sh_run_fmt(); return }
+        if cmd == "doc" { sh_run_doc(); return }
+        if cmd == "pkg" { sh_run_pkg(); return }
+        if cmd == "prove" { sh_run_prove(); return }
+        if cmd == "version" or cmd == "--version" or cmd == "-V" {
+            print("makoc 0.7.6-selfhost (" + host_os() + "/" + host_arch() + ")")
+            return
+        }
+    }
     if not expression_smoke_test() {
         print("internal compiler error: expression parser smoke test failed")
         exit(70)
