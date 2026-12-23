@@ -19,6 +19,7 @@
  * the OS, memory, string, slice, map, float, and POSIX-thread ABI primitives.
  */
 
+#define _CRT_SECURE_NO_WARNINGS 1
 #include <ctype.h>
 #include <errno.h>
 #include <stdint.h>
@@ -85,6 +86,11 @@ int64_t mako_sh_now_ns(void) {
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #define SH_TLS _Thread_local
 typedef pthread_t sh_thread_t;
 typedef pthread_mutex_t sh_mutex_t;
@@ -890,19 +896,65 @@ MakoShChan *mako_sh_chan_new(int64_t cap) {
     return ch;
 }
 
-void mako_sh_chan_send(MakoShChan *ch, int64_t val) {
-    if (!ch) return;
+int64_t mako_sh_chan_send(MakoShChan *ch, int64_t val) {
+    if (!ch) return 0;
     sh_mutex_lock(&ch->mu);
     while (ch->count == ch->cap && !ch->closed) {
         sh_cond_wait(&ch->not_full, &ch->mu);
     }
+    int64_t sent = 0;
     if (!ch->closed) {
         ch->buf[ch->tail] = val;
         ch->tail = (ch->tail + 1) % ch->cap;
         ch->count++;
         sh_cond_signal(&ch->not_empty);
+        sent = 1;
     }
     sh_mutex_unlock(&ch->mu);
+    return sent;
+}
+
+int64_t mako_sh_chan_try_send(MakoShChan *ch, int64_t val) {
+    if (!ch) return -1;
+    sh_mutex_lock(&ch->mu);
+    int64_t rc = 0;
+    if (ch->closed) {
+        rc = -1;
+    } else if (ch->count < ch->cap) {
+        ch->buf[ch->tail] = val;
+        ch->tail = (ch->tail + 1) % ch->cap;
+        ch->count++;
+        sh_cond_signal(&ch->not_empty);
+        rc = 1;
+    }
+    sh_mutex_unlock(&ch->mu);
+    return rc;
+}
+
+int64_t mako_sh_chan_send_timeout(MakoShChan *ch, int64_t val, int64_t timeout_ms) {
+    if (!ch) return -1;
+    int64_t start_ns = mako_sh_now_ns();
+    int64_t limit_ns = timeout_ms > 0 ? timeout_ms * 1000000LL : 0;
+    for (;;) {
+        int64_t rc = mako_sh_chan_try_send(ch, val);
+        if (rc != 0) return rc;
+        if (mako_sh_now_ns() - start_ns >= limit_ns) return 0;
+        sh_sleep_ns(200000);
+    }
+}
+
+int64_t mako_sh_chan_try_recv(MakoShChan *ch) {
+    if (!ch) return 0;
+    sh_mutex_lock(&ch->mu);
+    int64_t val = 0;
+    if (ch->count > 0) {
+        val = ch->buf[ch->head];
+        ch->head = (ch->head + 1) % ch->cap;
+        ch->count--;
+        sh_cond_signal(&ch->not_full);
+    }
+    sh_mutex_unlock(&ch->mu);
+    return val;
 }
 
 int64_t mako_sh_chan_recv(MakoShChan *ch) {
@@ -2573,6 +2625,537 @@ MakoShStr *mako_sh_regex_capture(const MakoShStr *pat, const MakoShStr *s, int64
 MakoShStr *mako_sh_regex_find(const MakoShStr *pat, const MakoShStr *s) {
     return mako_sh_regex_capture(pat, s, 0);
 }
+#endif
+
+/* ---- Additional core stdlib & concurrency primitives ---- */
+
+MakoShMap *mako_sh_map_clone(const MakoShMap *m) {
+    if (!m) return mako_sh_map_make(0, 8);
+    MakoShMap *out = mako_sh_map_make(m->is_str_key, m->cap > 8 ? m->cap : 8);
+    for (int64_t i = 0; i < m->order_len; i++) {
+        int64_t k = m->order[i];
+        if (mako_sh_map_has(m, k)) {
+            mako_sh_map_set(out, k, mako_sh_map_get(m, k));
+        }
+    }
+    return out;
+}
+
+MakoShStr *mako_sh_str_copy_pub(const MakoShStr *s) {
+    return sh_str_copy(s ? s->data : "", s ? s->len : 0);
+}
+
+MakoShStr *mako_sh_temp_dir(void) {
+#ifdef _WIN32
+    char buf[MAX_PATH];
+    DWORD n = GetTempPathA(MAX_PATH, buf);
+    return sh_str_copy(buf, (int64_t)n);
+#else
+    const char *t = getenv("TMPDIR");
+    if (!t || !t[0]) t = "/tmp";
+    return sh_str_from_cstr(t);
+#endif
+}
+
+MakoShStr *mako_sh_env_get_or(const MakoShStr *k, const MakoShStr *defv) {
+    char *ck = sh_to_cstr(k);
+    const char *v = getenv(ck);
+    free(ck);
+    if (v && v[0]) return sh_str_from_cstr(v);
+    return sh_str_copy(defv ? defv->data : "", defv ? defv->len : 0);
+}
+
+MakoShStr *mako_sh_path_clean(const MakoShStr *p) {
+    if (!p || p->len == 0) return sh_str_copy(".", 1);
+    int abs_p = (p->data[0] == '/');
+    MakoShSlice *parts = mako_sh_str_split(p, mako_sh_str_lit("/", 1));
+    MakoShSlice *stk = mako_sh_slice_make(0, parts->len > 0 ? parts->len : 4);
+    for (int64_t i = 0; i < parts->len; i++) {
+        MakoShStr *seg = (MakoShStr *)(uintptr_t)parts->data[i];
+        if (!seg || seg->len == 0 || (seg->len == 1 && seg->data[0] == '.')) continue;
+        if (seg->len == 2 && seg->data[0] == '.' && seg->data[1] == '.') {
+            if (stk->len > 0) {
+                MakoShStr *top = (MakoShStr *)(uintptr_t)stk->data[stk->len - 1];
+                if (!(top->len == 2 && top->data[0] == '.' && top->data[1] == '.')) {
+                    stk->len--;
+                    continue;
+                }
+            }
+            if (!abs_p) stk = mako_sh_slice_append(stk, (int64_t)(uintptr_t)seg);
+        } else {
+            stk = mako_sh_slice_append(stk, (int64_t)(uintptr_t)seg);
+        }
+    }
+    MakoShBuilder *sb = mako_sh_sb_new();
+    if (abs_p) mako_sh_sb_write_byte(sb, '/');
+    for (int64_t i = 0; i < stk->len; i++) {
+        if (i > 0) mako_sh_sb_write_byte(sb, '/');
+        mako_sh_sb_write(sb, (MakoShStr *)(uintptr_t)stk->data[i]);
+    }
+    MakoShStr *res = mako_sh_sb_string(sb);
+    mako_sh_drop_sb(sb);
+    mako_sh_drop_slice(stk);
+    mako_sh_drop_slice(parts);
+    if (res->len == 0) {
+        mako_sh_drop_str(res);
+        return sh_str_copy(".", 1);
+    }
+    return res;
+}
+
+/* FIPS 180-4 SHA-1 hex */
+static uint32_t sh_rotl32(uint32_t x, uint32_t n) { return (x << n) | (x >> (32u - n)); }
+MakoShStr *mako_sh_sha1(const MakoShStr *s) {
+    const uint8_t *msg = (const uint8_t *)(s && s->data ? s->data : "");
+    size_t len = (size_t)(s && s->len > 0 ? s->len : 0);
+    uint32_t H[5] = { 0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u };
+    size_t padded = ((len + 9u + 63u) / 64u) * 64u;
+    uint8_t *buf = (uint8_t *)xcalloc(padded, 1);
+    if (len > 0) memcpy(buf, msg, len);
+    buf[len] = 0x80u;
+    uint64_t bitlen = (uint64_t)len * 8u;
+    for (int i = 0; i < 8; i++) buf[padded - 8 + i] = (uint8_t)((bitlen >> (56 - 8 * i)) & 0xFFu);
+    for (size_t off = 0; off < padded; off += 64u) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++) {
+            w[i] = ((uint32_t)buf[off + i*4] << 24) | ((uint32_t)buf[off + i*4 + 1] << 16) |
+                   ((uint32_t)buf[off + i*4 + 2] << 8) | (uint32_t)buf[off + i*4 + 3];
+        }
+        for (int i = 16; i < 80; i++) w[i] = sh_rotl32(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
+        uint32_t a=H[0],b=H[1],c=H[2],d=H[3],e=H[4];
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+            else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+            else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
+            uint32_t t = sh_rotl32(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = sh_rotl32(b, 30); b = a; a = t;
+        }
+        H[0]+=a; H[1]+=b; H[2]+=c; H[3]+=d; H[4]+=e;
+    }
+    free(buf);
+    uint8_t dig[20];
+    for (int i = 0; i < 5; i++) {
+        dig[i*4]   = (uint8_t)(H[i] >> 24);
+        dig[i*4+1] = (uint8_t)(H[i] >> 16);
+        dig[i*4+2] = (uint8_t)(H[i] >> 8);
+        dig[i*4+3] = (uint8_t)(H[i]);
+    }
+    return sh_hex_from_bytes(dig, 20);
+}
+
+int64_t mako_sh_would_overflow_add(int64_t a, int64_t b) {
+    int64_t r;
+    return __builtin_add_overflow(a, b, &r) ? 1 : 0;
+}
+int64_t mako_sh_would_overflow_sub(int64_t a, int64_t b) {
+    int64_t r;
+    return __builtin_sub_overflow(a, b, &r) ? 1 : 0;
+}
+int64_t mako_sh_would_overflow_mul(int64_t a, int64_t b) {
+    int64_t r;
+    return __builtin_mul_overflow(a, b, &r) ? 1 : 0;
+}
+
+void mako_sh_alloc_track_reset(void) {}
+int64_t mako_sh_alloc_track_live(void) { return 0; }
+void mako_sh_runtime_stats_reset(void) {}
+
+typedef struct {
+    sh_mutex_t mu;
+    MakoShMap *inner;
+} MakoShCMap;
+
+MakoShCMap *mako_sh_cmap_new(void) {
+    MakoShCMap *cm = (MakoShCMap *)xcalloc(1, sizeof(MakoShCMap));
+    sh_mutex_init(&cm->mu);
+    cm->inner = mako_sh_map_make(1, 16);
+    return cm;
+}
+void mako_sh_cmap_set(MakoShCMap *cm, const MakoShStr *k, int64_t v) {
+    if (!cm) return;
+    sh_mutex_lock(&cm->mu);
+    mako_sh_map_set(cm->inner, (int64_t)(uintptr_t)k, v);
+    sh_mutex_unlock(&cm->mu);
+}
+int64_t mako_sh_cmap_get(MakoShCMap *cm, const MakoShStr *k) {
+    if (!cm) return 0;
+    sh_mutex_lock(&cm->mu);
+    int64_t v = mako_sh_map_get(cm->inner, (int64_t)(uintptr_t)k);
+    sh_mutex_unlock(&cm->mu);
+    return v;
+}
+int64_t mako_sh_cmap_has(MakoShCMap *cm, const MakoShStr *k) {
+    if (!cm) return 0;
+    sh_mutex_lock(&cm->mu);
+    int64_t v = mako_sh_map_has(cm->inner, (int64_t)(uintptr_t)k);
+    sh_mutex_unlock(&cm->mu);
+    return v;
+}
+void mako_sh_cmap_delete(MakoShCMap *cm, const MakoShStr *k) {
+    if (!cm) return;
+    sh_mutex_lock(&cm->mu);
+    mako_sh_map_delete(cm->inner, (int64_t)(uintptr_t)k);
+    sh_mutex_unlock(&cm->mu);
+}
+int64_t mako_sh_cmap_len(MakoShCMap *cm) {
+    if (!cm) return 0;
+    sh_mutex_lock(&cm->mu);
+    int64_t v = mako_sh_map_len(cm->inner);
+    sh_mutex_unlock(&cm->mu);
+    return v;
+}
+
+/* ---- Wave 2 ecosystem & testing helpers (maps_equal, path, fmt, fs, sha512, tcp/http) ---- */
+
+int64_t mako_sh_map_equal(const MakoShMap *a, const MakoShMap *b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    if (a->len != b->len || a->is_str_key != b->is_str_key) return 0;
+    for (int64_t i = 0; i < a->order_len; i++) {
+        int64_t k = a->order[i];
+        if (!mako_sh_map_has(a, k)) continue;
+        if (!mako_sh_map_has(b, k)) return 0;
+        if (mako_sh_map_get(a, k) != mako_sh_map_get(b, k)) return 0;
+    }
+    return 1;
+}
+
+void mako_sh_map_clear(MakoShMap *m) {
+    if (!m) return;
+    if (m->entries && m->cap > 0) memset(m->entries, 0, (size_t)m->cap * sizeof(MakoShMapEntry));
+    m->len = 0;
+    m->order_len = 0;
+}
+
+void mako_sh_map_copy(MakoShMap *dst, const MakoShMap *src) {
+    if (!dst || !src) return;
+    for (int64_t i = 0; i < src->order_len; i++) {
+        int64_t k = src->order[i];
+        if (mako_sh_map_has(src, k)) {
+            mako_sh_map_set(dst, k, mako_sh_map_get(src, k));
+        }
+    }
+}
+
+int64_t mako_sh_leak_mark(void) { return 0; }
+int64_t mako_sh_leak_check(int64_t mark) { (void)mark; return 0; }
+int64_t mako_sh_fn_has_env(const MakoShClosure *c) { return c != NULL ? 1 : 0; }
+int64_t mako_sh_abs(int64_t v) { return v < 0 ? -v : v; }
+
+MakoShStr *mako_sh_fmt_sprintf_d(const MakoShStr *fmt, int64_t v) {
+    char nbuf[32];
+    int nn = snprintf(nbuf, sizeof(nbuf), "%lld", (long long)v);
+    MakoShStr *ns = sh_str_copy(nbuf, nn);
+    MakoShBuilder *sb = mako_sh_sb_new();
+    int64_t n = (fmt && fmt->data) ? fmt->len : 0;
+    int used = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (!used && i + 1 < n && fmt->data[i] == '%' && (fmt->data[i + 1] == 'd' || fmt->data[i + 1] == 's' || fmt->data[i + 1] == 'v')) {
+            mako_sh_sb_write(sb, ns);
+            used = 1;
+            i++;
+        } else {
+            mako_sh_sb_write_byte(sb, (unsigned char)fmt->data[i]);
+        }
+    }
+    mako_sh_drop_str(ns);
+    MakoShStr *res = mako_sh_sb_string(sb);
+    mako_sh_drop_sb(sb);
+    return res;
+}
+
+MakoShStr *mako_sh_fmt_sprintf3(const MakoShStr *fmt, const MakoShStr *a, const MakoShStr *b, const MakoShStr *c) {
+    MakoShBuilder *sb = mako_sh_sb_new();
+    int64_t n = (fmt && fmt->data) ? fmt->len : 0;
+    int used = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (used < 3 && i + 1 < n && fmt->data[i] == '%' && fmt->data[i + 1] == 's') {
+            mako_sh_sb_write(sb, used == 0 ? a : (used == 1 ? b : c));
+            used++;
+            i++;
+        } else {
+            mako_sh_sb_write_byte(sb, (unsigned char)fmt->data[i]);
+        }
+    }
+    MakoShStr *res = mako_sh_sb_string(sb);
+    mako_sh_drop_sb(sb);
+    return res;
+}
+
+MakoShStr *mako_sh_path_base(const MakoShStr *p) {
+    if (!p || p->len == 0) return sh_str_copy(".", 1);
+    int64_t end = p->len;
+    while (end > 1 && p->data[end - 1] == '/') end--;
+    int64_t s = end;
+    while (s > 0 && p->data[s - 1] != '/') s--;
+    return sh_str_copy(p->data + s, end - s);
+}
+
+MakoShStr *mako_sh_path_dir(const MakoShStr *p) {
+    if (!p || p->len == 0) return sh_str_copy(".", 1);
+    int64_t end = p->len;
+    while (end > 1 && p->data[end - 1] == '/') end--;
+    int64_t s = end;
+    while (s > 0 && p->data[s - 1] != '/') s--;
+    if (s == 0) return sh_str_copy(".", 1);
+    if (s == 1) return sh_str_copy("/", 1);
+    return sh_str_copy(p->data, s - 1);
+}
+
+MakoShStr *mako_sh_path_ext(const MakoShStr *p) {
+    if (!p || p->len == 0) return sh_str_copy("", 0);
+    for (int64_t i = p->len - 1; i >= 0; i--) {
+        if (p->data[i] == '/') break;
+        if (p->data[i] == '.') return sh_str_copy(p->data + i, p->len - i);
+    }
+    return sh_str_copy("", 0);
+}
+
+int64_t mako_sh_remove_all(const MakoShStr *path) {
+    char *cp = sh_to_cstr(path);
+#ifdef _WIN32
+    int rc = DeleteFileA(cp) ? 0 : (RemoveDirectoryA(cp) ? 0 : -1);
+#else
+    struct stat st;
+    if (lstat(cp, &st) != 0) { free(cp); return 0; }
+    if (!S_ISDIR(st.st_mode)) {
+        int rc = unlink(cp);
+        free(cp);
+        return rc == 0 ? 0 : -1;
+    }
+    DIR *d = opendir(cp);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            size_t clen = strlen(cp) + strlen(ent->d_name) + 2;
+            char *child = (char *)xmalloc(clen);
+            snprintf(child, clen, "%s/%s", cp, ent->d_name);
+            MakoShStr *cs = sh_str_from_cstr(child);
+            mako_sh_remove_all(cs);
+            mako_sh_drop_str(cs);
+            free(child);
+        }
+        closedir(d);
+    }
+    int rc = rmdir(cp);
+#endif
+    free(cp);
+    return rc == 0 ? 0 : -1;
+}
+
+/* FIPS 180-4 SHA-512 hex */
+static uint64_t sh_rotr64(uint64_t x, uint32_t n) { return (x >> n) | (x << (64u - n)); }
+MakoShStr *mako_sh_sha512(const MakoShStr *s) {
+    static const uint64_t K[80] = {
+        0x428a2f98d728ae22ULL,0x7137449123ef65cdULL,0xb5c0fbcfec4d3b2fULL,0xe9b5dba58189dbbcULL,
+        0x3956c25bf348b538ULL,0x59f111f1b605d019ULL,0x923f82a4af194f9bULL,0xab1c5ed5da6d8118ULL,
+        0xd807aa98a3030242ULL,0x12835b0145706fbeULL,0x243185be4ee4b28cULL,0x550c7dc3d5ffb4e2ULL,
+        0x72be5d74f27b896fULL,0x80deb1fe3b1696b1ULL,0x9bdc06a725c71235ULL,0xc19bf174cf692694ULL,
+        0xe49b69c19ef14ad2ULL,0xefbe4786384f25e3ULL,0x0fc19dc68b8cd5b5ULL,0x240ca1cc77ac9c65ULL,
+        0x2de92c6f592b0275ULL,0x4a7484aa6ea6e483ULL,0x5cb0a9dcbd41fbd4ULL,0x76f988da831153b5ULL,
+        0x983e5152ee66dfabULL,0xa831c66d2db43210ULL,0xb00327c898fb213fULL,0xbf597fc7beef0ee4ULL,
+        0xc6e00bf33da88fc2ULL,0xd5a79147930aa725ULL,0x06ca6351e003826fULL,0x142929670a0e6e70ULL,
+        0x27b70a8546d22ffcULL,0x2e1b21385c26c926ULL,0x4d2c6dfc5ac42aedULL,0x53380d139d95b3dfULL,
+        0x650a73548baf63deULL,0x766a0abb3c77b2a8ULL,0x81c2c92e47edaee6ULL,0x92722c851482353bULL,
+        0xa2bfe8a14cf10364ULL,0xa81a664bbc423001ULL,0xc24b8b70d0f89791ULL,0xc76c51a30654be30ULL,
+        0xd192e819d6ef5218ULL,0xd69906245565a910ULL,0xf40e35855771202aULL,0x106aa07032bbd1b8ULL,
+        0x19a4c116b8d2d0c8ULL,0x1e376c085141ab53ULL,0x2748774cdf8eeb99ULL,0x34b0bcb5e19b48a8ULL,
+        0x391c0cb3c5c95a63ULL,0x4ed8aa4ae3418acbULL,0x5b9cca4f7763e373ULL,0x682e6ff3d6b2b8a3ULL,
+        0x748f82ee5defb2fcULL,0x78a5636f43172f60ULL,0x84c87814a1f0ab72ULL,0x8cc702081a6439ecULL,
+        0x90befffa23631e28ULL,0xa4506cebde82bde9ULL,0xbef9a3f7b2c67915ULL,0xc67178f2e372532bULL,
+        0xca273eceea26619cULL,0xd186b8c721c0c207ULL,0xeada7dd6cde0eb1eULL,0xf57d4f7fee6ed178ULL,
+        0x06f067aa72176fbaULL,0x0a637dc5a2c898a6ULL,0x113f9804bef90daeULL,0x1b710b35131c471bULL,
+        0x28db77f523047d84ULL,0x32caab7b40c72493ULL,0x3c9ebe0a15c9bebcULL,0x431d67c49c100d4cULL,
+        0x4cc5d4becb3e42b6ULL,0x597f299cfc657e2aULL,0x5fcb6fab3ad6faecULL,0x6c44198c4a475817ULL
+    };
+    uint64_t H[8] = {
+        0x6a09e667f3bcc908ULL,0xbb67ae8584caa73bULL,0x3c6ef372fe94f82bULL,0xa54ff53a5f1d36f1ULL,
+        0x510e527fade682d1ULL,0x9b05688c2b3e6c1fULL,0x1f83d9abfb41bd6bULL,0x5be0cd19137e2179ULL
+    };
+    const uint8_t *msg = (const uint8_t *)(s && s->data ? s->data : "");
+    size_t len = (size_t)(s && s->len > 0 ? s->len : 0);
+    size_t padded = ((len + 17u + 127u) / 128u) * 128u;
+    uint8_t *buf = (uint8_t *)xcalloc(padded, 1);
+    if (len > 0) memcpy(buf, msg, len);
+    buf[len] = 0x80u;
+    uint64_t bitlen = (uint64_t)len * 8u;
+    for (int i = 0; i < 8; i++) buf[padded - 8 + i] = (uint8_t)((bitlen >> (56 - 8 * i)) & 0xFFu);
+    for (size_t off = 0; off < padded; off += 128u) {
+        uint64_t w[80];
+        for (int i = 0; i < 16; i++) {
+            uint64_t v = 0;
+            for (int b = 0; b < 8; b++) v = (v << 8) | buf[off + i*8 + b];
+            w[i] = v;
+        }
+        for (int i = 16; i < 80; i++) {
+            uint64_t s0 = sh_rotr64(w[i-15], 1) ^ sh_rotr64(w[i-15], 8) ^ (w[i-15] >> 7);
+            uint64_t s1 = sh_rotr64(w[i-2], 19) ^ sh_rotr64(w[i-2], 61) ^ (w[i-2] >> 6);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint64_t a=H[0],b=H[1],c=H[2],d=H[3],e=H[4],f=H[5],g=H[6],h=H[7];
+        for (int i = 0; i < 80; i++) {
+            uint64_t S1 = sh_rotr64(e, 14) ^ sh_rotr64(e, 18) ^ sh_rotr64(e, 41);
+            uint64_t ch = (e & f) ^ ((~e) & g);
+            uint64_t t1 = h + S1 + ch + K[i] + w[i];
+            uint64_t S0 = sh_rotr64(a, 28) ^ sh_rotr64(a, 34) ^ sh_rotr64(a, 39);
+            uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint64_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        H[0]+=a; H[1]+=b; H[2]+=c; H[3]+=d; H[4]+=e; H[5]+=f; H[6]+=g; H[7]+=h;
+    }
+    free(buf);
+    uint8_t dig[64];
+    for (int i = 0; i < 8; i++) {
+        for (int b = 0; b < 8; b++) dig[i*8 + b] = (uint8_t)(H[i] >> (56 - 8 * b));
+    }
+    return sh_hex_from_bytes(dig, 64);
+}
+
+/* POSIX TCP & HTTP core primitives */
+#ifndef _WIN32
+int64_t mako_sh_tcp_listen(int64_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 64) != 0) {
+        close(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+}
+
+int64_t mako_sh_tcp_accept(int64_t lfd) {
+    int cfd = accept((int)lfd, NULL, NULL);
+    return cfd >= 0 ? (int64_t)cfd : -1;
+}
+
+int64_t mako_sh_tcp_connect(const MakoShStr *host, int64_t port) {
+    char *chost = sh_to_cstr(host);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { free(chost); return -1; }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, chost, &addr.sin_addr) <= 0) {
+        struct hostent *he = gethostbyname(chost);
+        if (!he || !he->h_addr_list || !he->h_addr_list[0]) {
+            free(chost); close(fd); return -1;
+        }
+        memcpy(&addr.sin_addr, he->h_addr_list[0], sizeof(addr.sin_addr));
+    }
+    free(chost);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+}
+
+int64_t mako_sh_tcp_write(int64_t fd, const MakoShStr *data) {
+    if (fd < 0 || !data || data->len <= 0) return 0;
+    ssize_t n = send((int)fd, data->data, (size_t)data->len, 0);
+    return n >= 0 ? (int64_t)n : -1;
+}
+
+MakoShStr *mako_sh_tcp_read(int64_t fd, int64_t max_bytes) {
+    if (fd < 0 || max_bytes <= 0) return sh_str_copy("", 0);
+    if (max_bytes > 1048576) max_bytes = 1048576;
+    char *buf = (char *)xmalloc((size_t)max_bytes + 1);
+    ssize_t n = recv((int)fd, buf, (size_t)max_bytes, 0);
+    if (n <= 0) { free(buf); return sh_str_copy("", 0); }
+    buf[n] = '\0';
+    MakoShStr *out = (MakoShStr *)xmalloc(sizeof(MakoShStr));
+    out->data = buf;
+    out->len = (int64_t)n;
+    out->owned = 1;
+    return out;
+}
+
+int64_t mako_sh_tcp_close(int64_t fd) {
+    if (fd < 0) return -1;
+    return close((int)fd) == 0 ? 0 : -1;
+}
+
+int64_t mako_sh_io_wait(int64_t fd, int64_t timeout_ms) {
+    if (fd < 0) return -1;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET((int)fd, &rfds);
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (int)((timeout_ms % 1000) * 1000);
+    int r = select((int)fd + 1, &rfds, NULL, NULL, &tv);
+    return r > 0 ? 1 : (r == 0 ? 0 : -1);
+}
+
+MakoShStr *mako_sh_http_get(const MakoShStr *url) {
+    if (!url || url->len < 8 || memcmp(url->data, "http://", 7) != 0) return sh_str_copy("", 0);
+    int64_t p = 7;
+    int64_t host_end = p;
+    while (host_end < url->len && url->data[host_end] != ':' && url->data[host_end] != '/') host_end++;
+    MakoShStr *host = sh_str_copy(url->data + p, host_end - p);
+    int64_t port = 80;
+    int64_t path_pos = host_end;
+    if (path_pos < url->len && url->data[path_pos] == ':') {
+        path_pos++;
+        port = 0;
+        while (path_pos < url->len && url->data[path_pos] >= '0' && url->data[path_pos] <= '9') {
+            port = port * 10 + (url->data[path_pos] - '0');
+            path_pos++;
+        }
+    }
+    const char *path_ptr = (path_pos < url->len) ? (url->data + path_pos) : "/";
+    int64_t path_len = (path_pos < url->len) ? (url->len - path_pos) : 1;
+    int64_t fd = mako_sh_tcp_connect(host, port);
+    if (fd < 0) { mako_sh_drop_str(host); return sh_str_copy("", 0); }
+    MakoShBuilder *req = mako_sh_sb_new();
+    mako_sh_sb_write(req, mako_sh_str_lit("GET ", 4));
+    for (int64_t i = 0; i < path_len; i++) mako_sh_sb_write_byte(req, (unsigned char)path_ptr[i]);
+    mako_sh_sb_write(req, mako_sh_str_lit(" HTTP/1.0\r\nHost: ", 17));
+    mako_sh_sb_write(req, host);
+    mako_sh_sb_write(req, mako_sh_str_lit("\r\nConnection: close\r\n\r\n", 23));
+    MakoShStr *reqs = mako_sh_sb_string(req);
+    mako_sh_tcp_write(fd, reqs);
+    mako_sh_drop_str(reqs);
+    mako_sh_drop_sb(req);
+    mako_sh_drop_str(host);
+    MakoShBuilder *resp = mako_sh_sb_new();
+    for (;;) {
+        MakoShStr *chunk = mako_sh_tcp_read(fd, 4096);
+        if (chunk->len == 0) { mako_sh_drop_str(chunk); break; }
+        mako_sh_sb_write(resp, chunk);
+        mako_sh_drop_str(chunk);
+    }
+    mako_sh_tcp_close(fd);
+    MakoShStr *full = mako_sh_sb_string(resp);
+    mako_sh_drop_sb(resp);
+    int64_t sep = mako_sh_str_index(full, mako_sh_str_lit("\r\n\r\n", 4));
+    if (sep < 0) return full;
+    MakoShStr *body = sh_str_copy(full->data + sep + 4, full->len - sep - 4);
+    mako_sh_drop_str(full);
+    return body;
+}
+#else
+int64_t mako_sh_tcp_listen(int64_t port) { (void)port; return -1; }
+int64_t mako_sh_tcp_accept(int64_t lfd) { (void)lfd; return -1; }
+int64_t mako_sh_tcp_connect(const MakoShStr *h, int64_t p) { (void)h; (void)p; return -1; }
+int64_t mako_sh_tcp_write(int64_t fd, const MakoShStr *d) { (void)fd; (void)d; return -1; }
+MakoShStr *mako_sh_tcp_read(int64_t fd, int64_t m) { (void)fd; (void)m; return sh_str_copy("", 0); }
+int64_t mako_sh_tcp_close(int64_t fd) { (void)fd; return -1; }
+int64_t mako_sh_io_wait(int64_t fd, int64_t t) { (void)fd; (void)t; return -1; }
+MakoShStr *mako_sh_http_get(const MakoShStr *u) { (void)u; return sh_str_copy("", 0); }
 #endif
 
 MakoShStr *mako_sh_host_os(void) {

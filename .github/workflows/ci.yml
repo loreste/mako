@@ -727,14 +727,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./target/release/mako.exe build compiler/main.mko --no-incremental -o makoc-stage1.exe
+          ./target/release/mako.exe build --backend c compiler/main.mko --no-incremental -o makoc-stage1.exe
           clang -std=c11 -O2 -Wall -Wextra -Werror -c runtime/selfhost_rt.c -o selfhost_rt.obj
           ./makoc-stage1.exe build compiler/main.mko --rt selfhost_rt.obj --emit-obj stage2.obj -o makoc-stage2.exe
           ./makoc-stage2.exe build compiler/main.mko --rt selfhost_rt.obj --emit-obj stage3.obj -o makoc-stage3.exe
           cmp -s stage2.obj stage3.obj
           ./makoc-stage3.exe version
           ./makoc-stage3.exe build compiler/testdata/selfhost_bootstrap_smoke.mko --rt selfhost_rt.obj -o smoke-s3.exe
-          ./target/release/mako.exe build compiler/testdata/selfhost_bootstrap_smoke.mko --no-incremental -o smoke-s0.exe
+          ./target/release/mako.exe build --backend c compiler/testdata/selfhost_bootstrap_smoke.mko --no-incremental -o smoke-s0.exe
           diff -u <(./smoke-s0.exe) <(./smoke-s3.exe)
           ./makoc-stage3.exe check compiler/testdata/selfhost_lang_parity.mko
           ./makoc-stage3.exe lint --identity compiler/testdata/selfhost_lang_parity.mko

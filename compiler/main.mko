@@ -277,6 +277,8 @@ fn sh_build_source_to_exe(source: string, out_exe: string, emit_obj: string, rt_
     }
     let mut link_cmd = if host_os() == "windows" {
         "clang -O2 -o " + out_exe + " " + obj_path + " " + rt_path
+    } else if host_os() == "linux" {
+        "cc -O2 -no-pie -pthread -o " + out_exe + " " + obj_path + " " + rt_path
     } else {
         "cc -O2 -pthread -o " + out_exe + " " + obj_path + " " + rt_path
     }
@@ -1063,7 +1065,12 @@ fn main() {
         let obj_path = temp_file("mako-selfhost")
         write_file(obj_path, codegen.object_bytes)
         let exe_path = temp_file("mako-selfhost-exe")
-        let link_rc = exec_run("cc -o " + exe_path + " " + obj_path)
+        let sl_link = if host_os() == "linux" {
+            "cc -nostdlib -o " + exe_path + " " + obj_path
+        } else {
+            "cc -o " + exe_path + " " + obj_path
+        }
+        let link_rc = exec_run(sl_link)
         remove_file(obj_path)
         if link_rc != 0 {
             print("link failed: exit " + format_int(link_rc))

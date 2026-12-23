@@ -32,10 +32,10 @@ const SH_TY_TUPLE_BASE = 50
 const SH_TY_STRUCT_BASE = 100
 const SH_TY_ENUM_BASE = 500
 const SH_TY_IFACE_BASE = 800
-const SH_TY_MAP_STR_BASE = 1000
-const SH_TY_MAP_INT_BASE = 2000
-const SH_TY_CHAN_BASE = 3000
-const SH_TY_SLICE_BASE = 10000
+const SH_TY_CHAN_BASE = 1000
+const SH_TY_MAP_STR_BASE = 100000
+const SH_TY_MAP_INT_BASE = 500000
+const SH_TY_SLICE_BASE = 1000000
 
 // ---- Flat 23-opcode IR -----------------------------------------------------
 const SH_OP_CONST_INT = 1
@@ -294,7 +294,50 @@ const SH_RT_REGEX_MATCH = 199
 const SH_RT_REGEX_FIND = 200
 const SH_RT_REGEX_CAPTURE = 201
 const SH_RT_DBG_INT = 202
-const SH_RT_COUNT = 203
+const SH_RT_CHAN_TRY_SEND = 203
+const SH_RT_CHAN_SEND_TIMEOUT = 204
+const SH_RT_CHAN_TRY_RECV = 205
+const SH_RT_MAP_CLONE = 206
+const SH_RT_STR_COPY_PUB = 207
+const SH_RT_TEMP_DIR = 208
+const SH_RT_ENV_GET_OR = 209
+const SH_RT_PATH_CLEAN = 210
+const SH_RT_SHA1 = 211
+const SH_RT_WOULD_OVF_ADD = 212
+const SH_RT_WOULD_OVF_SUB = 213
+const SH_RT_WOULD_OVF_MUL = 214
+const SH_RT_ALLOC_TRACK_RESET = 215
+const SH_RT_ALLOC_TRACK_LIVE = 216
+const SH_RT_RUNTIME_STATS_RESET = 217
+const SH_RT_CMAP_NEW = 218
+const SH_RT_CMAP_SET = 219
+const SH_RT_CMAP_GET = 220
+const SH_RT_CMAP_HAS = 221
+const SH_RT_CMAP_DELETE = 222
+const SH_RT_CMAP_LEN = 223
+const SH_RT_MAP_EQUAL = 224
+const SH_RT_LEAK_MARK = 225
+const SH_RT_LEAK_CHECK = 226
+const SH_RT_FN_HAS_ENV = 227
+const SH_RT_ABS = 228
+const SH_RT_FMT_SPRINTF_D = 229
+const SH_RT_FMT_SPRINTF3 = 230
+const SH_RT_PATH_BASE = 231
+const SH_RT_PATH_DIR = 232
+const SH_RT_PATH_EXT = 233
+const SH_RT_REMOVE_ALL = 234
+const SH_RT_SHA512 = 235
+const SH_RT_TCP_LISTEN = 236
+const SH_RT_TCP_ACCEPT = 237
+const SH_RT_TCP_CONNECT = 238
+const SH_RT_TCP_WRITE = 239
+const SH_RT_TCP_READ = 240
+const SH_RT_TCP_CLOSE = 241
+const SH_RT_IO_WAIT = 242
+const SH_RT_HTTP_GET = 243
+const SH_RT_MAP_CLEAR = 244
+const SH_RT_MAP_COPY = 245
+const SH_RT_COUNT = 246
 
 // ---- Expression AST node kinds ---------------------------------------------
 const SHE_INT = 1
@@ -679,19 +722,62 @@ fn sh_rt_name(rt_id: int) -> string {
     if rt_id == SH_RT_REGEX_FIND { return "mako_sh_regex_find" }
     if rt_id == SH_RT_REGEX_CAPTURE { return "mako_sh_regex_capture" }
     if rt_id == SH_RT_DBG_INT { return "mako_sh_dbg_int" }
+    if rt_id == SH_RT_CHAN_TRY_SEND { return "mako_sh_chan_try_send" }
+    if rt_id == SH_RT_CHAN_SEND_TIMEOUT { return "mako_sh_chan_send_timeout" }
+    if rt_id == SH_RT_CHAN_TRY_RECV { return "mako_sh_chan_try_recv" }
+    if rt_id == SH_RT_MAP_CLONE { return "mako_sh_map_clone" }
+    if rt_id == SH_RT_STR_COPY_PUB { return "mako_sh_str_copy_pub" }
+    if rt_id == SH_RT_TEMP_DIR { return "mako_sh_temp_dir" }
+    if rt_id == SH_RT_ENV_GET_OR { return "mako_sh_env_get_or" }
+    if rt_id == SH_RT_PATH_CLEAN { return "mako_sh_path_clean" }
+    if rt_id == SH_RT_SHA1 { return "mako_sh_sha1" }
+    if rt_id == SH_RT_WOULD_OVF_ADD { return "mako_sh_would_overflow_add" }
+    if rt_id == SH_RT_WOULD_OVF_SUB { return "mako_sh_would_overflow_sub" }
+    if rt_id == SH_RT_WOULD_OVF_MUL { return "mako_sh_would_overflow_mul" }
+    if rt_id == SH_RT_ALLOC_TRACK_RESET { return "mako_sh_alloc_track_reset" }
+    if rt_id == SH_RT_ALLOC_TRACK_LIVE { return "mako_sh_alloc_track_live" }
+    if rt_id == SH_RT_RUNTIME_STATS_RESET { return "mako_sh_runtime_stats_reset" }
+    if rt_id == SH_RT_CMAP_NEW { return "mako_sh_cmap_new" }
+    if rt_id == SH_RT_CMAP_SET { return "mako_sh_cmap_set" }
+    if rt_id == SH_RT_CMAP_GET { return "mako_sh_cmap_get" }
+    if rt_id == SH_RT_CMAP_HAS { return "mako_sh_cmap_has" }
+    if rt_id == SH_RT_CMAP_DELETE { return "mako_sh_cmap_delete" }
+    if rt_id == SH_RT_CMAP_LEN { return "mako_sh_cmap_len" }
+    if rt_id == SH_RT_MAP_EQUAL { return "mako_sh_map_equal" }
+    if rt_id == SH_RT_LEAK_MARK { return "mako_sh_leak_mark" }
+    if rt_id == SH_RT_LEAK_CHECK { return "mako_sh_leak_check" }
+    if rt_id == SH_RT_FN_HAS_ENV { return "mako_sh_fn_has_env" }
+    if rt_id == SH_RT_ABS { return "mako_sh_abs" }
+    if rt_id == SH_RT_FMT_SPRINTF_D { return "mako_sh_fmt_sprintf_d" }
+    if rt_id == SH_RT_FMT_SPRINTF3 { return "mako_sh_fmt_sprintf3" }
+    if rt_id == SH_RT_PATH_BASE { return "mako_sh_path_base" }
+    if rt_id == SH_RT_PATH_DIR { return "mako_sh_path_dir" }
+    if rt_id == SH_RT_PATH_EXT { return "mako_sh_path_ext" }
+    if rt_id == SH_RT_REMOVE_ALL { return "mako_sh_remove_all" }
+    if rt_id == SH_RT_SHA512 { return "mako_sh_sha512" }
+    if rt_id == SH_RT_TCP_LISTEN { return "mako_sh_tcp_listen" }
+    if rt_id == SH_RT_TCP_ACCEPT { return "mako_sh_tcp_accept" }
+    if rt_id == SH_RT_TCP_CONNECT { return "mako_sh_tcp_connect" }
+    if rt_id == SH_RT_TCP_WRITE { return "mako_sh_tcp_write" }
+    if rt_id == SH_RT_TCP_READ { return "mako_sh_tcp_read" }
+    if rt_id == SH_RT_TCP_CLOSE { return "mako_sh_tcp_close" }
+    if rt_id == SH_RT_IO_WAIT { return "mako_sh_io_wait" }
+    if rt_id == SH_RT_HTTP_GET { return "mako_sh_http_get" }
+    if rt_id == SH_RT_MAP_CLEAR { return "mako_sh_map_clear" }
+    if rt_id == SH_RT_MAP_COPY { return "mako_sh_map_copy" }
     return "mako_sh_unknown"
 }
 
 fn sh_ty_is_tuple(ty: int) -> bool { return ty >= SH_TY_TUPLE_BASE and ty < SH_TY_STRUCT_BASE }
 fn sh_ty_is_struct(ty: int) -> bool { return ty >= SH_TY_STRUCT_BASE and ty < SH_TY_ENUM_BASE }
 fn sh_ty_is_enum(ty: int) -> bool { return ty >= SH_TY_ENUM_BASE and ty < SH_TY_IFACE_BASE }
-fn sh_ty_is_iface(ty: int) -> bool { return ty >= SH_TY_IFACE_BASE and ty < SH_TY_MAP_STR_BASE }
+fn sh_ty_is_iface(ty: int) -> bool { return ty >= SH_TY_IFACE_BASE and ty < SH_TY_CHAN_BASE }
+fn sh_ty_is_chan(ty: int) -> bool { return ty == SH_TY_CHAN or (ty >= SH_TY_CHAN_BASE and ty < SH_TY_MAP_STR_BASE) }
 fn sh_ty_is_map_str(ty: int) -> bool { return ty >= SH_TY_MAP_STR_BASE and ty < SH_TY_MAP_INT_BASE }
-fn sh_ty_is_map_int(ty: int) -> bool { return ty >= SH_TY_MAP_INT_BASE and ty < SH_TY_CHAN_BASE }
-fn sh_ty_is_map(ty: int) -> bool { return ty >= SH_TY_MAP_STR_BASE and ty < SH_TY_CHAN_BASE }
-fn sh_ty_is_chan(ty: int) -> bool { return ty == SH_TY_CHAN or (ty >= SH_TY_CHAN_BASE and ty < SH_TY_SLICE_BASE) }
+fn sh_ty_is_map_int(ty: int) -> bool { return ty >= SH_TY_MAP_INT_BASE and ty < SH_TY_SLICE_BASE }
+fn sh_ty_is_map(ty: int) -> bool { return ty >= SH_TY_MAP_STR_BASE and ty < SH_TY_SLICE_BASE }
 fn sh_ty_chan_elem(ty: int) -> int {
-    if ty >= SH_TY_CHAN_BASE and ty < SH_TY_SLICE_BASE { return ty - SH_TY_CHAN_BASE }
+    if ty >= SH_TY_CHAN_BASE and ty < SH_TY_MAP_STR_BASE { return ty - SH_TY_CHAN_BASE }
     return SH_TY_INT
 }
 fn sh_ty_is_slice(ty: int) -> bool { return ty >= SH_TY_SLICE_BASE }
@@ -958,6 +1044,9 @@ fn sh_parse_type(
     }
     if kind == TK_IDENT {
         let name = source[tok_start[pos]:tok_end[pos]]
+        if name == "raw" {
+            return sh_parse_type(source, tok_kind, tok_start, tok_end, pos + 1, structs, enums, ifaces)
+        }
         // `map[K]V`
         if name == "map" and pos + 1 < ntok and tok_kind[pos + 1] == TK_LBRACKET {
             let kt = sh_parse_type(source, tok_kind, tok_start, tok_end, pos + 2, structs, enums, ifaces)
@@ -1240,6 +1329,37 @@ fn sh_parse_atom(
         let root = len(nodes)
         nodes = append(nodes, ShExpr { kind: SHE_IF, tok: pos, a: cond.root, b: then_e.root, c: else_root })
         return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: cur, ok: true, error: "" }
+    }
+
+    // `chan_open[T](cap)` or `chan_open(cap)` -> `make(chan[T], cap)`
+    if tk == TK_IDENT and source[tok_start[pos]:tok_end[pos]] == "chan_open" {
+        let mut cur = pos + 1
+        let mut ety = SH_TY_INT
+        if cur < ntok and (tok_kind[cur] == TK_LBRACKET or tok_kind[cur] == TK_LT) {
+            let et = sh_parse_type(source, tok_kind, tok_start, tok_end, cur + 1, structs, enums, ifaces)
+            if et[0] >= 0 and et[0] < 1000 { ety = et[0] }
+            let close = sh_find_matching_kind(tok_kind, cur)
+            if close >= 0 { cur = close + 1 }
+        }
+        if cur < ntok and tok_kind[cur] == TK_LPAREN {
+            let mut cap_root = -1
+            cur = cur + 1
+            if cur < ntok and tok_kind[cur] != TK_RPAREN {
+                let ce = sh_parse_expr_rec(source, tok_kind, tok_start, tok_end, tok_line, cur, structs, enums, ifaces, true, 0, nodes, args, ftoks)
+                if not ce.ok { return ce }
+                nodes = sh_clone_exprs(ce.nodes)
+                args = sh_clone_ints(ce.args)
+                ftoks = sh_clone_ints(ce.field_toks)
+                cap_root = ce.root
+                cur = ce.next
+            }
+            if cur >= ntok or tok_kind[cur] != TK_RPAREN {
+                return sh_expr_err(cur, "expected `)` after chan_open(...)")
+            }
+            let root = len(nodes)
+            nodes = append(nodes, ShExpr { kind: SHE_MAKE, tok: pos, a: SH_TY_CHAN_BASE + ety, b: cap_root, c: -1 })
+            return ShExprParse { nodes: nodes, args: args, field_toks: ftoks, root: root, next: cur + 1, ok: true, error: "" }
+        }
     }
 
     // `make([]T, len[, cap])` or `make(map[K]V[, hint])`

@@ -444,24 +444,28 @@ full-compiler object emission verified on Linux ARM64 (ELF64), Linux x86_64
 2. **Stage 1** (`makoc-stage1 build compiler/main.mko --emit-obj stage2.o -o makoc-stage2`)
    compiles all 326 functions and 51 structs of the compiler directly to a
    native relocatable Mach-O/ELF64/COFF object file byte-for-byte in Mako
-   (1.48 MB) and links it with the minimal platform ABI shim
+   (1.56 MB) and links it with the minimal platform ABI shim
    (`runtime/selfhost_rt.c`) → `makoc-stage2`.
 3. **Stage 2** (`makoc-stage2 build compiler/main.mko --emit-obj stage3.o -o makoc-stage3`)
    rebuilds the exact same compiler sources in ~0.25s CPU time → `makoc-stage3`.
 4. **Fixed point**: `cmp stage2.o stage3.o` passes with **0 bytes difference**
    (byte-for-byte identical native relocatable object files). Stage 3 passes
-   **53 differential Stage 0 vs Stage 3 execution checks** (including
+   **55 differential Stage 0 vs Stage 3 execution checks** (including
    `examples/mako_style.mko`, `examples/extern_c.mko`, `examples/share_rc.mko`,
    `examples/arena.mko`, `examples/base64.mko`, `examples/actor_sharded.mko`,
    `examples/derive_json.mko`, `examples/extras.mko`, `examples/regex_capture.mko`,
    `examples/errors_wrap.mko`, `examples/cancel.mko`, `examples/labeled_break.mko`,
-   `examples/range.mko`, `examples/import_main.mko`, and 39 more canonical
-   language/stdlib/concurrency examples), full CLI parity (`build`, `run`,
-   `check`, `test`, `lint --identity`, `fmt --check`, `doc`, `pkg`, `prove`,
-   `version`), path-sensitive NLL positive & negative `hold` checks, an
-   AddressSanitizer-verified general CFG heap drop stress test (**0 leaks**
-   under `leaks --atExit`), and all 8 kernels of `examples/bench/micro.mko`
-   with exact checksums.
+   `examples/range.mko`, `examples/import_main.mko`, `examples/io_wait.mko`,
+   `examples/http_get.mko`, and 39 more canonical language/stdlib/concurrency
+   examples), 8 live `examples/testing/*_test.mko` suites (`add_test`,
+   `compound_assign_test`, `raw_array_safety_test`,
+   `chan_string_send_timeout_test`, `actor_nested_state_test`,
+   `iface_multi_test`, `capturing_closure_test`, `map_chan_test`), full CLI
+   parity (`build`, `run`, `check`, `test`, `lint --identity`, `fmt --check`,
+   `doc`, `pkg`, `prove`, `version`), path-sensitive NLL positive & negative
+   `hold` checks, an AddressSanitizer-verified general CFG heap drop stress
+   test (**0 leaks** under `leaks --atExit`), and all 8 kernels of
+   `examples/bench/micro.mko` with exact checksums.
 
 ### Architecture of `makoc`
 
@@ -524,15 +528,16 @@ full-compiler object emission verified on Linux ARM64 (ELF64), Linux x86_64
 ### Known limits (honest, documented)
 
 - **Corpus & optional ecosystem breadth**: `makoc check` currently passes
-  **117 / 156** non-server `examples/*.mko` programs (and **53 / 53**
-  differential fixtures in `scripts/selfhost-gate.sh`). The remaining 39
-  examples are library-only files without `fn main()` (4) and optional
-  heavy-ecosystem demos (HTTP/HTTP2/gRPC/WebSocket/TLS/SQLite/SMTP/Redis/SIP/GPU/WSI/LLM).
-- **Live Linux/Windows CI**: wired into `.github/workflows/ci.yml` (`selfhost`
-  matrix job on `ubuntu-latest`, `macos-latest`, `windows-latest`), awaiting
-  first CI push to observe live Linux and Windows runner execution alongside
-  already-verified macOS ARM64 native execution and cross-target ELF64/PE-COFF
-  object emission.
+  **119 / 156** non-server `examples/*.mko` programs (**55 / 55** differential
+  fixtures in `scripts/selfhost-gate.sh`), and `makoc test` currently compiles,
+  links, and passes **145 / 490** `examples/testing/*_test.mko` files live.
+  The remaining examples/tests exercise optional heavy-ecosystem bindings
+  (HTTP2/gRPC/WebSocket/TLS/SQLite/SMTP/Redis/SIP/Diameter/GPU/WSI/LLM/JPEG/ZIP)
+  and deep Stage-0 edge-case suites.
+- **Cross-OS CI**: `.github/workflows/ci.yml` runs the `selfhost` hard-gate
+  matrix across `ubuntu-latest`, `macos-latest`, and `windows-latest` (including
+  Linux `-nostdlib` / `-no-pie` linking and Windows `--backend c` Stage-0
+  bootstrap + native PE/COFF Stage 1→2→3 fixed point).
 
 ## Verification command
 

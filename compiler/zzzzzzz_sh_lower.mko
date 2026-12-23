@@ -74,6 +74,7 @@ fn sh_box_interface_insts(
         let mname = imeths[idef.meth_start + m].name
         let mut fi = sh_find_fn(fns, tname + "__" + mname)
         if fi < 0 { fi = sh_find_fn(fns, tname + "_" + mname) }
+        if fi < 0 { fi = sh_find_fn(fns, idef.name + "_" + tname + "_" + mname) }
         if fi < 0 {
             // Also check `<IfaceName>_<method>(self: ConcreteType, ...)`
             let cand_name = idef.name + "_" + mname
@@ -1059,14 +1060,28 @@ fn sh_lower_expr(
         }
         let base = sh_lower_expr(source, tok_kind, tok_start, tok_end, nodes, args, field_toks, n.a, structs, fields, enums, variants, ifaces, imeths, consts, fns, params, locals, str_base, nlbl, fn_body_offset, fn_base_count, param_base_count, cap_base_count, cur_ret_ty)
         if not base.ok { return base }
-        if not sh_ty_is_struct(base.ty) {
-            return sh_lower_expr_err("field access on non-struct type")
-        }
-        let sidx = sh_ty_struct_idx(base.ty)
         let fname = source[tok_start[n.tok]:tok_end[n.tok]]
-        let fidx = sh_find_field(structs, fields, sidx, fname)
-        if fidx < 0 {
-            return sh_lower_expr_err("unknown field `" + fname + "` on struct `" + structs[sidx].name + "`")
+        let mut sidx = -1
+        let mut fidx = -1
+        if sh_ty_is_struct(base.ty) {
+            sidx = sh_ty_struct_idx(base.ty)
+            fidx = sh_find_field(structs, fields, sidx, fname)
+            if fidx < 0 {
+                return sh_lower_expr_err("unknown field `" + fname + "` on struct `" + structs[sidx].name + "`")
+            }
+        } else if base.ty == SH_TY_ANY {
+            // Generic / unwrapped Option|Result struct field lookup fallback
+            let mut si_s = 0
+            while si_s < len(structs) {
+                let fi_s = sh_find_field(structs, fields, si_s, fname)
+                if fi_s >= 0 { sidx = si_s; fidx = fi_s; break }
+                si_s = si_s + 1
+            }
+            if fidx < 0 {
+                return sh_lower_expr_err("field access on non-struct type")
+            }
+        } else {
+            return sh_lower_expr_err("field access on non-struct type")
         }
         insts = sh_clone_insts(base.insts)
         strs = sh_clone_strings(base.strings)
@@ -1109,8 +1124,13 @@ fn sh_lower_expr(
             return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
         }
         if sh_ty_is_map(base.ty) {
+            if sh_ty_is_enum(idx.ty) { insts = append(insts, ShInst { op: SH_OP_FIELD_GET, a: 0, b: 0 }) }
             insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_GET, b: 2 })
             return sh_lower_expr_ok(insts, strs, nlbl, sh_ty_map_val(base.ty), nfns, nparams, ncaps, moved)
+        }
+        if base.ty == SH_TY_ANY and idx.ty == SH_TY_STRING {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_GET, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_ANY, nfns, nparams, ncaps, moved)
         }
         insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_SLICE_GET, b: 2 })
         let ety = if sh_ty_is_slice(base.ty) { sh_ty_slice_elem(base.ty) } else { SH_TY_INT }
@@ -1374,30 +1394,46 @@ fn sh_lower_expr(
                 return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_BOOL, nfns, nparams, ncaps, moved)
             }
 
-            // Channel methods: `ch.send(v)`, `ch.recv()`, `ch.close()`
-            if sh_ty_is_chan(rres.ty) {
-                let mut i = 0
-                while i < argc {
-                    let ar = sh_lower_expr(source, tok_kind, tok_start, tok_end, nodes, args, field_toks, args[n.b + i], structs, fields, enums, variants, ifaces, imeths, consts, fns, params, locals, str_base + len(strs), nlbl, fn_body_offset, fn_base_count + len(nfns), param_base_count + len(nparams), cap_base_count + len(ncaps), cur_ret_ty)
-                    if not ar.ok { return ar }
-                    let mut k = 0
-                    while k < len(ar.insts) { insts = append(insts, ar.insts[k]); k = k + 1 }
-                    k = 0
-                    while k < len(ar.strings) { strs = append(strs, ar.strings[k]); k = k + 1 }
-                    nlbl = ar.next_label
-                    i = i + 1
-                }
-                if mname == "send" and argc == 1 {
-                    insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CHAN_SEND, b: 2 })
-                    return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_VOID, nfns, nparams, ncaps, moved)
-                }
-                if mname == "recv" and argc == 0 {
-                    insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CHAN_RECV, b: 1 })
-                    return sh_lower_expr_ok(insts, strs, nlbl, sh_ty_chan_elem(rres.ty), nfns, nparams, ncaps, moved)
-                }
-                if mname == "close" and argc == 0 {
-                    insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CHAN_CLOSE, b: 1 })
-                    return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_VOID, nfns, nparams, ncaps, moved)
+            // Channel methods: `ch.send(v)`, `ch.try_send(v)`, `ch.send_timeout(v, ms)`, `ch.recv()`, `ch.try_recv()`, `ch.close()`
+            if sh_ty_is_chan(rres.ty) or rres.ty == SH_TY_ANY {
+                if (mname == "send" and argc == 1) or (mname == "try_send" and argc == 1) or (mname == "send_timeout" and argc == 2) or (mname == "recv" and argc == 0) or (mname == "try_recv" and argc == 0) or (mname == "close" and argc == 0) {
+                    let mut i = 0
+                    while i < argc {
+                        let ar = sh_lower_expr(source, tok_kind, tok_start, tok_end, nodes, args, field_toks, args[n.b + i], structs, fields, enums, variants, ifaces, imeths, consts, fns, params, locals, str_base + len(strs), nlbl, fn_body_offset, fn_base_count + len(nfns), param_base_count + len(nparams), cap_base_count + len(ncaps), cur_ret_ty)
+                        if not ar.ok { return ar }
+                        let mut k = 0
+                        while k < len(ar.insts) { insts = append(insts, ar.insts[k]); k = k + 1 }
+                        k = 0
+                        while k < len(ar.strings) { strs = append(strs, ar.strings[k]); k = k + 1 }
+                        nlbl = ar.next_label
+                        i = i + 1
+                    }
+                    if mname == "send" and argc == 1 {
+                        insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CHAN_SEND, b: 2 })
+                        return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_BOOL, nfns, nparams, ncaps, moved)
+                    }
+                    if mname == "try_send" and argc == 1 {
+                        insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CHAN_TRY_SEND, b: 2 })
+                        return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+                    }
+                    if mname == "send_timeout" and argc == 2 {
+                        insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CHAN_SEND_TIMEOUT, b: 3 })
+                        return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+                    }
+                    if mname == "recv" and argc == 0 {
+                        insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CHAN_RECV, b: 1 })
+                        let cety = if sh_ty_is_chan(rres.ty) { sh_ty_chan_elem(rres.ty) } else { SH_TY_ANY }
+                        return sh_lower_expr_ok(insts, strs, nlbl, cety, nfns, nparams, ncaps, moved)
+                    }
+                    if mname == "try_recv" and argc == 0 {
+                        insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CHAN_TRY_RECV, b: 1 })
+                        let cety = if sh_ty_is_chan(rres.ty) { sh_ty_chan_elem(rres.ty) } else { SH_TY_ANY }
+                        return sh_lower_expr_ok(insts, strs, nlbl, cety, nfns, nparams, ncaps, moved)
+                    }
+                    if mname == "close" and argc == 0 {
+                        insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CHAN_CLOSE, b: 1 })
+                        return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_VOID, nfns, nparams, ncaps, moved)
+                    }
                 }
             }
 
@@ -1738,10 +1774,12 @@ fn sh_lower_expr(
             return sh_lower_expr_ok(insts, strs, nlbl, arg_tys[0], nfns, nparams, ncaps, moved)
         }
         if (cname == "delete" or cname == "map_delete") and argc == 2 {
+            if sh_ty_is_enum(arg_tys[1]) { insts = append(insts, ShInst { op: SH_OP_FIELD_GET, a: 0, b: 0 }) }
             insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_DELETE, b: 2 })
             return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_VOID, nfns, nparams, ncaps, moved)
         }
         if (cname == "map_has" or cname == "has_key" or cname == "has") and argc == 2 {
+            if sh_ty_is_enum(arg_tys[1]) { insts = append(insts, ShInst { op: SH_OP_FIELD_GET, a: 0, b: 0 }) }
             insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_HAS, b: 2 })
             return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_BOOL, nfns, nparams, ncaps, moved)
         }
@@ -2358,6 +2396,214 @@ fn sh_lower_expr(
             insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_REGEX_CAPTURE, b: 3 })
             return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
         }
+        if cname == "maps_keys" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_KEYS, b: 1 })
+            let kty = if sh_ty_is_map_str(arg_tys[0]) { SH_TY_STRING } else { SH_TY_INT }
+            return sh_lower_expr_ok(insts, strs, nlbl, kty + SH_TY_SLICE_BASE, nfns, nparams, ncaps, moved)
+        }
+        if cname == "maps_values" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_VALUES, b: 1 })
+            let vty = if sh_ty_is_map(arg_tys[0]) { sh_ty_map_val(arg_tys[0]) } else { SH_TY_INT }
+            return sh_lower_expr_ok(insts, strs, nlbl, vty + SH_TY_SLICE_BASE, nfns, nparams, ncaps, moved)
+        }
+        if cname == "maps_clone" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_CLONE, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, arg_tys[0], nfns, nparams, ncaps, moved)
+        }
+        if cname == "maps_has" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_HAS, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_BOOL, nfns, nparams, ncaps, moved)
+        }
+        if cname == "maps_delete" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_DELETE, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_VOID, nfns, nparams, ncaps, moved)
+        }
+        if cname == "strings_copy" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_STR_COPY_PUB, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
+        if cname == "as_bytes" and argc == 1 {
+            if arg_tys[0] == SH_TY_STRING {
+                insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_BYTES_FROM_STR, b: 1 })
+            }
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT + SH_TY_SLICE_BASE, nfns, nparams, ncaps, moved)
+        }
+        if cname == "fn_drop" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_DROP, a: 0, b: 0 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_VOID, nfns, nparams, ncaps, moved)
+        }
+        if cname == "temp_dir" and argc == 0 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_TEMP_DIR, b: 0 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
+        if cname == "env_get_or" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_ENV_GET_OR, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
+        if cname == "path_clean" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_PATH_CLEAN, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
+        if cname == "fmt_sprintf" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_FMT_SPRINTF1, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
+        if cname == "json_get_string" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_JSON_GET_STR, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
+        if (cname == "sha1" or cname == "sha1_hex") and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_SHA1, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
+        if cname == "chan_try_send" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CHAN_TRY_SEND, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "chan_send_timeout" and argc == 3 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CHAN_SEND_TIMEOUT, b: 3 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "chan_try_recv" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CHAN_TRY_RECV, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "would_overflow_add" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_WOULD_OVF_ADD, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_BOOL, nfns, nparams, ncaps, moved)
+        }
+        if cname == "would_overflow_sub" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_WOULD_OVF_SUB, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_BOOL, nfns, nparams, ncaps, moved)
+        }
+        if cname == "would_overflow_mul" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_WOULD_OVF_MUL, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_BOOL, nfns, nparams, ncaps, moved)
+        }
+        if cname == "alloc_track_reset" and argc == 0 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_ALLOC_TRACK_RESET, b: 0 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_VOID, nfns, nparams, ncaps, moved)
+        }
+        if cname == "alloc_track_live" and argc == 0 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_ALLOC_TRACK_LIVE, b: 0 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "runtime_stats_reset" and argc == 0 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_RUNTIME_STATS_RESET, b: 0 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_VOID, nfns, nparams, ncaps, moved)
+        }
+        if cname == "cmap_new" and argc == 0 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CMAP_NEW, b: 0 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "cmap_set" and argc == 3 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CMAP_SET, b: 3 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_VOID, nfns, nparams, ncaps, moved)
+        }
+        if cname == "cmap_get" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CMAP_GET, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "cmap_has" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CMAP_HAS, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_BOOL, nfns, nparams, ncaps, moved)
+        }
+        if cname == "cmap_delete" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CMAP_DELETE, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_VOID, nfns, nparams, ncaps, moved)
+        }
+        if cname == "cmap_len" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_CMAP_LEN, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "maps_equal" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_EQUAL, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_BOOL, nfns, nparams, ncaps, moved)
+        }
+        if cname == "maps_clear" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_CLEAR, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_VOID, nfns, nparams, ncaps, moved)
+        }
+        if cname == "maps_copy" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_COPY, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_VOID, nfns, nparams, ncaps, moved)
+        }
+        if cname == "leak_mark" and argc == 0 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_LEAK_MARK, b: 0 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "leak_check" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_LEAK_CHECK, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "fn_has_env" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_FN_HAS_ENV, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_BOOL, nfns, nparams, ncaps, moved)
+        }
+        if cname == "abs" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_ABS, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "fmt_sprintf_d" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_FMT_SPRINTF_D, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
+        if cname == "fmt_sprintf3" and argc == 4 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_FMT_SPRINTF3, b: 4 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
+        if cname == "path_base" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_PATH_BASE, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
+        if cname == "path_dir" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_PATH_DIR, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
+        if cname == "path_ext" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_PATH_EXT, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
+        if cname == "remove_all" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_REMOVE_ALL, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if (cname == "sha512" or cname == "sha512_hex") and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_SHA512, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
+        if cname == "tcp_listen" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_TCP_LISTEN, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "tcp_accept" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_TCP_ACCEPT, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "tcp_connect" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_TCP_CONNECT, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "tcp_write" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_TCP_WRITE, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "tcp_read" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_TCP_READ, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
+        if cname == "tcp_close" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_TCP_CLOSE, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "io_wait" and argc == 2 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_IO_WAIT, b: 2 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_INT, nfns, nparams, ncaps, moved)
+        }
+        if cname == "http_get" and argc == 1 {
+            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_HTTP_GET, b: 1 })
+            return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
+        }
         if cname == "str_slice" and argc == 3 {
             insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_STR_SLICE, b: 3 })
             return sh_lower_expr_ok(insts, strs, nlbl, SH_TY_STRING, nfns, nparams, ncaps, moved)
@@ -2573,11 +2819,12 @@ fn sh_compile_program(source: string, tokens: []Token) -> ShProgram {
             let bend = it.body_end
             while cur < bend {
                 if tok_kind[cur] == TK_SEMICOLON or tok_kind[cur] == TK_COMMA { cur = cur + 1; continue }
-                if tok_kind[cur] != TK_IDENT or cur + 1 >= bend or tok_kind[cur + 1] != TK_COLON {
+                if tok_kind[cur] != TK_IDENT or cur + 1 >= bend {
                     return sh_prog_err("expected `field: T` in struct `" + structs[sidx].name + "`")
                 }
                 let fname = source[tok_start[cur]:tok_end[cur]]
-                let ty_res = sh_parse_type(source, tok_kind, tok_start, tok_end, cur + 2, structs, enums, ifaces)
+                let ty_pos = if tok_kind[cur + 1] == TK_COLON { cur + 2 } else { cur + 1 }
+                let ty_res = sh_parse_type(source, tok_kind, tok_start, tok_end, ty_pos, structs, enums, ifaces)
                 if ty_res[0] < 0 {
                     return sh_prog_err("unknown field signature for `" + fname + "` in `" + structs[sidx].name + "`")
                 }
@@ -3385,6 +3632,28 @@ fn sh_compile_program(source: string, tokens: []Token) -> ShProgram {
         let mut cur = 0
         let bend = len(f_kind)
 
+        // Single-expression `if cond { a } else { b }` closure body (`|x| if ...`)
+        if f.is_closure and f.ret_ty != SH_TY_VOID and bend > 0 and f_kind[0] == TK_IF {
+            let ep_c = sh_parse_expr(source, f_kind, f_start, f_end, f_line, 0, structs, enums, ifaces, true)
+            if ep_c.ok and ep_c.next == bend {
+                let lr_c = sh_lower_expr(source, f_kind, f_start, f_end, ep_c.nodes, ep_c.args, ep_c.field_toks, ep_c.root, structs, fields, enums, variants, ifaces, imeths, consts, fns, params, locals, len(strings), next_label, f.body_start, len(fns), len(params), len(caps), f.ret_ty)
+                if not lr_c.ok { return sh_prog_err("fn `" + f.name + "` closure if-expr error: " + lr_c.error) }
+                let mut kc = 0
+                while kc < len(lr_c.insts) { insts = append(insts, lr_c.insts[kc]); kc = kc + 1 }
+                kc = 0
+                while kc < len(lr_c.strings) { strings = append(strings, lr_c.strings[kc]); kc = kc + 1 }
+                kc = 0
+                while kc < len(lr_c.new_fns) { fns = append(fns, lr_c.new_fns[kc]); kc = kc + 1 }
+                kc = 0
+                while kc < len(lr_c.new_params) { params = append(params, lr_c.new_params[kc]); kc = kc + 1 }
+                kc = 0
+                while kc < len(lr_c.new_caps) { caps = append(caps, lr_c.new_caps[kc]); kc = kc + 1 }
+                next_label = lr_c.next_label
+                insts = append(insts, ShInst { op: SH_OP_RET, a: 0, b: 0 })
+                cur = bend
+            }
+        }
+
         while cur < bend {
             let tk = f_kind[cur]
             if tk == TK_SEMICOLON or tk == TK_COMMA {
@@ -3783,9 +4052,12 @@ fn sh_compile_program(source: string, tokens: []Token) -> ShProgram {
                 continue
             }
 
-            // `crew t { ... }` or `crew { ... }`
+            // `crew [:policy] [t] { ... }`
             if tk == TK_CREW {
                 cur = cur + 1
+                if cur + 1 < bend and f_kind[cur] == TK_COLON and f_kind[cur + 1] == TK_IDENT {
+                    cur = cur + 2
+                }
                 let mut cname = ""
                 if cur < bend and f_kind[cur] == TK_IDENT {
                     cname = source[f_start[cur]:f_end[cur]]
@@ -4720,6 +4992,47 @@ fn sh_compile_program(source: string, tokens: []Token) -> ShProgram {
                     cur = cur + 1
                     let ep = sh_parse_expr(source, f_kind, f_start, f_end, f_line, cur, structs, enums, ifaces, true)
                     if not ep.ok { return sh_prog_err("fn `" + f.name + "` tuple destructuring expr error: " + ep.error) }
+                    // Go-style comma-ok map lookup: `let v, ok = m[k]`
+                    if len(dnames) == 2 and ep.nodes[ep.root].kind == SHE_INDEX {
+                        let mnode = ep.nodes[ep.root]
+                        let mbr = sh_lower_expr(source, f_kind, f_start, f_end, ep.nodes, ep.args, ep.field_toks, mnode.a, structs, fields, enums, variants, ifaces, imeths, consts, fns, params, locals, len(strings), next_label, f.body_start, len(fns), len(params), len(caps), f.ret_ty)
+                        if mbr.ok and sh_ty_is_map(mbr.ty) {
+                            let mut k = 0
+                            while k < len(mbr.insts) { insts = append(insts, mbr.insts[k]); k = k + 1 }
+                            k = 0
+                            while k < len(mbr.strings) { strings = append(strings, mbr.strings[k]); k = k + 1 }
+                            next_label = mbr.next_label
+                            let mslot = next_slot; next_slot = next_slot + 1
+                            insts = append(insts, ShInst { op: SH_OP_STORE_LOCAL, a: mslot, b: 0 })
+                            let mkr = sh_lower_expr(source, f_kind, f_start, f_end, ep.nodes, ep.args, ep.field_toks, mnode.b, structs, fields, enums, variants, ifaces, imeths, consts, fns, params, locals, len(strings), next_label, f.body_start, len(fns), len(params), len(caps), f.ret_ty)
+                            if not mkr.ok { return sh_prog_err("fn `" + f.name + "` map comma-ok key error: " + mkr.error) }
+                            k = 0
+                            while k < len(mkr.insts) { insts = append(insts, mkr.insts[k]); k = k + 1 }
+                            k = 0
+                            while k < len(mkr.strings) { strings = append(strings, mkr.strings[k]); k = k + 1 }
+                            next_label = mkr.next_label
+                            let kslot = next_slot; next_slot = next_slot + 1
+                            insts = append(insts, ShInst { op: SH_OP_STORE_LOCAL, a: kslot, b: 0 })
+                            if dnames[0] != "_" {
+                                let vslot = next_slot; next_slot = next_slot + 1
+                                insts = append(insts, ShInst { op: SH_OP_LOAD_LOCAL, a: mslot, b: 0 })
+                                insts = append(insts, ShInst { op: SH_OP_LOAD_LOCAL, a: kslot, b: 0 })
+                                insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_GET, b: 2 })
+                                insts = append(insts, ShInst { op: SH_OP_STORE_LOCAL, a: vslot, b: 0 })
+                                locals = append(locals, ShLocalVar { name: dnames[0], slot: vslot, ty: sh_ty_map_val(mbr.ty), depth: depth, is_hold: false, moved: false })
+                            }
+                            if dnames[1] != "_" {
+                                let okslot = next_slot; next_slot = next_slot + 1
+                                insts = append(insts, ShInst { op: SH_OP_LOAD_LOCAL, a: mslot, b: 0 })
+                                insts = append(insts, ShInst { op: SH_OP_LOAD_LOCAL, a: kslot, b: 0 })
+                                insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_HAS, b: 2 })
+                                insts = append(insts, ShInst { op: SH_OP_STORE_LOCAL, a: okslot, b: 0 })
+                                locals = append(locals, ShLocalVar { name: dnames[1], slot: okslot, ty: SH_TY_BOOL, depth: depth, is_hold: false, moved: false })
+                            }
+                            cur = ep.next
+                            continue
+                        }
+                    }
                     let lr = sh_lower_expr(source, f_kind, f_start, f_end, ep.nodes, ep.args, ep.field_toks, ep.root, structs, fields, enums, variants, ifaces, imeths, consts, fns, params, locals, len(strings), next_label, f.body_start, len(fns), len(params), len(caps), f.ret_ty)
                     if not lr.ok { return sh_prog_err("fn `" + f.name + "` tuple destructuring lower error: " + lr.error) }
                     let mut k = 0
@@ -4865,6 +5178,69 @@ fn sh_compile_program(source: string, tokens: []Token) -> ShProgram {
                 return sh_prog_err("fn `" + f.name + "` stmt error at line " + format_int(stmt_line) + ": " + lhs_p.error)
             }
             cur = lhs_p.next
+            if cur < bend and (f_kind[cur] == TK_PLUS_PLUS or f_kind[cur] == TK_MINUS_MINUS) {
+                let inc_op = if f_kind[cur] == TK_PLUS_PLUS { SH_BIN_ADD } else { SH_BIN_SUB }
+                cur = cur + 1
+                let lhs_node = lhs_p.nodes[lhs_p.root]
+                if lhs_node.kind == SHE_IDENT {
+                    let vname = source[f_start[lhs_node.tok]:f_end[lhs_node.tok]]
+                    let li = sh_find_local(locals, vname)
+                    if li < 0 { return sh_prog_err("fn `" + f.name + "` inc/dec unknown local `" + vname + "`") }
+                    insts = append(insts, ShInst { op: SH_OP_LOAD_LOCAL, a: locals[li].slot, b: 0 })
+                    insts = append(insts, ShInst { op: SH_OP_CONST_INT, a: 1, b: 0 })
+                    insts = append(insts, ShInst { op: SH_OP_BINARY, a: inc_op, b: 0 })
+                    insts = append(insts, ShInst { op: SH_OP_STORE_LOCAL, a: locals[li].slot, b: 0 })
+                    continue
+                }
+                if lhs_node.kind == SHE_FIELD {
+                    let br = sh_lower_expr(source, f_kind, f_start, f_end, lhs_p.nodes, lhs_p.args, lhs_p.field_toks, lhs_node.a, structs, fields, enums, variants, ifaces, imeths, consts, fns, params, locals, len(strings), next_label, f.body_start, len(fns), len(params), len(caps), f.ret_ty)
+                    if not br.ok or not sh_ty_is_struct(br.ty) { return sh_prog_err("fn `" + f.name + "` field inc/dec error") }
+                    let sidx2 = sh_ty_struct_idx(br.ty)
+                    let fname2 = source[f_start[lhs_node.tok]:f_end[lhs_node.tok]]
+                    let fidx2 = sh_find_field(structs, fields, sidx2, fname2)
+                    if fidx2 < 0 { return sh_prog_err("fn `" + f.name + "` unknown field `" + fname2 + "`") }
+                    let mut k = 0
+                    while k < len(br.insts) { insts = append(insts, br.insts[k]); k = k + 1 }
+                    insts = append(insts, ShInst { op: SH_OP_DUP, a: 0, b: 0 })
+                    insts = append(insts, ShInst { op: SH_OP_FIELD_GET, a: fidx2, b: 0 })
+                    insts = append(insts, ShInst { op: SH_OP_CONST_INT, a: 1, b: 0 })
+                    insts = append(insts, ShInst { op: SH_OP_BINARY, a: inc_op, b: 0 })
+                    insts = append(insts, ShInst { op: SH_OP_FIELD_SET, a: fidx2, b: 0 })
+                    continue
+                }
+                if lhs_node.kind == SHE_INDEX {
+                    let br = sh_lower_expr(source, f_kind, f_start, f_end, lhs_p.nodes, lhs_p.args, lhs_p.field_toks, lhs_node.a, structs, fields, enums, variants, ifaces, imeths, consts, fns, params, locals, len(strings), next_label, f.body_start, len(fns), len(params), len(caps), f.ret_ty)
+                    if not br.ok { return sh_prog_err("fn `" + f.name + "` index inc/dec base error") }
+                    let ir = sh_lower_expr(source, f_kind, f_start, f_end, lhs_p.nodes, lhs_p.args, lhs_p.field_toks, lhs_node.b, structs, fields, enums, variants, ifaces, imeths, consts, fns, params, locals, len(strings), next_label, f.body_start, len(fns), len(params), len(caps), f.ret_ty)
+                    if not ir.ok { return sh_prog_err("fn `" + f.name + "` index inc/dec idx error") }
+                    let bslot = next_slot; next_slot = next_slot + 1
+                    let islot = next_slot; next_slot = next_slot + 1
+                    let mut k = 0
+                    while k < len(br.insts) { insts = append(insts, br.insts[k]); k = k + 1 }
+                    insts = append(insts, ShInst { op: SH_OP_STORE_LOCAL, a: bslot, b: 0 })
+                    k = 0
+                    while k < len(ir.insts) { insts = append(insts, ir.insts[k]); k = k + 1 }
+                    insts = append(insts, ShInst { op: SH_OP_STORE_LOCAL, a: islot, b: 0 })
+                    insts = append(insts, ShInst { op: SH_OP_LOAD_LOCAL, a: bslot, b: 0 })
+                    insts = append(insts, ShInst { op: SH_OP_LOAD_LOCAL, a: islot, b: 0 })
+                    insts = append(insts, ShInst { op: SH_OP_LOAD_LOCAL, a: bslot, b: 0 })
+                    insts = append(insts, ShInst { op: SH_OP_LOAD_LOCAL, a: islot, b: 0 })
+                    if sh_ty_is_map(br.ty) {
+                        insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_GET, b: 2 })
+                    } else {
+                        insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_SLICE_GET, b: 2 })
+                    }
+                    insts = append(insts, ShInst { op: SH_OP_CONST_INT, a: 1, b: 0 })
+                    insts = append(insts, ShInst { op: SH_OP_BINARY, a: inc_op, b: 0 })
+                    if sh_ty_is_map(br.ty) {
+                        insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_SET, b: 3 })
+                    } else {
+                        insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_SLICE_SET, b: 3 })
+                    }
+                    insts = append(insts, ShInst { op: SH_OP_DROP, a: 0, b: 0 })
+                    continue
+                }
+            }
             if cur < bend and (
                 f_kind[cur] == TK_ASSIGN or f_kind[cur] == TK_PLUS_EQ or
                 f_kind[cur] == TK_MINUS_EQ or f_kind[cur] == TK_STAR_EQ or
@@ -4927,6 +5303,24 @@ fn sh_compile_program(source: string, tokens: []Token) -> ShProgram {
                     k = 0
                     while k < len(ir.strings) { strings = append(strings, ir.strings[k]); k = k + 1 }
                     next_label = ir.next_label
+                    if sh_ty_is_map(br.ty) and sh_ty_is_enum(ir.ty) {
+                        insts = append(insts, ShInst { op: SH_OP_FIELD_GET, a: 0, b: 0 })
+                    }
+                    if assign_op != TK_ASSIGN {
+                        let bslot = next_slot; next_slot = next_slot + 1
+                        let islot = next_slot; next_slot = next_slot + 1
+                        insts = append(insts, ShInst { op: SH_OP_STORE_LOCAL, a: islot, b: 0 })
+                        insts = append(insts, ShInst { op: SH_OP_STORE_LOCAL, a: bslot, b: 0 })
+                        insts = append(insts, ShInst { op: SH_OP_LOAD_LOCAL, a: bslot, b: 0 })
+                        insts = append(insts, ShInst { op: SH_OP_LOAD_LOCAL, a: islot, b: 0 })
+                        insts = append(insts, ShInst { op: SH_OP_LOAD_LOCAL, a: bslot, b: 0 })
+                        insts = append(insts, ShInst { op: SH_OP_LOAD_LOCAL, a: islot, b: 0 })
+                        if sh_ty_is_map(br.ty) {
+                            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_GET, b: 2 })
+                        } else {
+                            insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_SLICE_GET, b: 2 })
+                        }
+                    }
                     let rr = sh_lower_expr(source, f_kind, f_start, f_end, rhs_p.nodes, rhs_p.args, rhs_p.field_toks, rhs_p.root, structs, fields, enums, variants, ifaces, imeths, consts, fns, params, locals, len(strings), next_label, f.body_start, len(fns), len(params), len(caps), f.ret_ty)
                     if not rr.ok { return sh_prog_err("fn `" + f.name + "` index assign rhs error: " + rr.error) }
                     k = 0
@@ -4934,6 +5328,11 @@ fn sh_compile_program(source: string, tokens: []Token) -> ShProgram {
                     k = 0
                     while k < len(rr.strings) { strings = append(strings, rr.strings[k]); k = k + 1 }
                     next_label = rr.next_label
+                    if assign_op == TK_PLUS_EQ { insts = append(insts, ShInst { op: SH_OP_BINARY, a: SH_BIN_ADD, b: 0 }) }
+                    if assign_op == TK_MINUS_EQ { insts = append(insts, ShInst { op: SH_OP_BINARY, a: SH_BIN_SUB, b: 0 }) }
+                    if assign_op == TK_STAR_EQ { insts = append(insts, ShInst { op: SH_OP_BINARY, a: SH_BIN_MUL, b: 0 }) }
+                    if assign_op == TK_SLASH_EQ { insts = append(insts, ShInst { op: SH_OP_BINARY, a: SH_BIN_DIV, b: 0 }) }
+                    if assign_op == TK_PERCENT_EQ { insts = append(insts, ShInst { op: SH_OP_BINARY, a: SH_BIN_MOD, b: 0 }) }
                     if sh_ty_is_map(br.ty) {
                         insts = append(insts, ShInst { op: SH_OP_CALL_RT, a: SH_RT_MAP_SET, b: 3 })
                     } else {
@@ -4957,6 +5356,10 @@ fn sh_compile_program(source: string, tokens: []Token) -> ShProgram {
                     k = 0
                     while k < len(br.strings) { strings = append(strings, br.strings[k]); k = k + 1 }
                     next_label = br.next_label
+                    if assign_op != TK_ASSIGN {
+                        insts = append(insts, ShInst { op: SH_OP_DUP, a: 0, b: 0 })
+                        insts = append(insts, ShInst { op: SH_OP_FIELD_GET, a: fidx2, b: 0 })
+                    }
                     let rr = sh_lower_expr(source, f_kind, f_start, f_end, rhs_p.nodes, rhs_p.args, rhs_p.field_toks, rhs_p.root, structs, fields, enums, variants, ifaces, imeths, consts, fns, params, locals, len(strings), next_label, f.body_start, len(fns), len(params), len(caps), f.ret_ty)
                     if not rr.ok { return sh_prog_err("fn `" + f.name + "` field assign rhs error: " + rr.error) }
                     k = 0
@@ -4964,6 +5367,11 @@ fn sh_compile_program(source: string, tokens: []Token) -> ShProgram {
                     k = 0
                     while k < len(rr.strings) { strings = append(strings, rr.strings[k]); k = k + 1 }
                     next_label = rr.next_label
+                    if assign_op == TK_PLUS_EQ { insts = append(insts, ShInst { op: SH_OP_BINARY, a: SH_BIN_ADD, b: 0 }) }
+                    if assign_op == TK_MINUS_EQ { insts = append(insts, ShInst { op: SH_OP_BINARY, a: SH_BIN_SUB, b: 0 }) }
+                    if assign_op == TK_STAR_EQ { insts = append(insts, ShInst { op: SH_OP_BINARY, a: SH_BIN_MUL, b: 0 }) }
+                    if assign_op == TK_SLASH_EQ { insts = append(insts, ShInst { op: SH_OP_BINARY, a: SH_BIN_DIV, b: 0 }) }
+                    if assign_op == TK_PERCENT_EQ { insts = append(insts, ShInst { op: SH_OP_BINARY, a: SH_BIN_MOD, b: 0 }) }
                     insts = append(insts, ShInst { op: SH_OP_FIELD_SET, a: fidx2, b: 0 })
                     continue
                 }

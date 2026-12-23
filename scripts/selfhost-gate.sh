@@ -595,7 +595,9 @@ for ex in \
   "$repo_dir/examples/iface_self.mko" \
   "$repo_dir/examples/import_main.mko" \
   "$repo_dir/examples/import_as_main.mko" \
-  "$repo_dir/examples/actor_sharded.mko"
+  "$repo_dir/examples/actor_sharded.mko" \
+  "$repo_dir/examples/io_wait.mko" \
+  "$repo_dir/examples/http_get.mko"
 do
   ex_s0_exe="/tmp/makoc-ex-s0"
   ex_s3_exe="/tmp/makoc-ex-s3"
@@ -619,6 +621,13 @@ done
 "$stage3" check "$repo_dir/examples/hold_break_ok.mko" >/dev/null
 "$stage3" check "$repo_dir/examples/hold_reassign.mko" >/dev/null
 "$stage3" test "$repo_dir/examples/testing/add_test.mko" --rt "$rt_obj" >/dev/null
+"$stage3" test "$repo_dir/examples/testing/compound_assign_test.mko" --rt "$rt_obj" >/dev/null
+"$stage3" test "$repo_dir/examples/testing/raw_array_safety_test.mko" --rt "$rt_obj" >/dev/null
+"$stage3" test "$repo_dir/examples/testing/chan_string_send_timeout_test.mko" --rt "$rt_obj" >/dev/null
+"$stage3" test "$repo_dir/examples/testing/actor_nested_state_test.mko" --rt "$rt_obj" >/dev/null
+"$stage3" test "$repo_dir/examples/testing/iface_multi_test.mko" --rt "$rt_obj" >/dev/null
+"$stage3" test "$repo_dir/examples/testing/capturing_closure_test.mko" --rt "$rt_obj" >/dev/null
+"$stage3" test "$repo_dir/examples/testing/map_chan_test.mko" --rt "$rt_obj" >/dev/null
 "$stage3" lint --identity "$repo_dir/compiler/testdata/selfhost_lang_parity.mko" >/dev/null
 "$stage3" fmt --check "$repo_dir/compiler/testdata/selfhost_lang_parity.mko" >/dev/null
 "$stage3" doc "$repo_dir/compiler/testdata/selfhost_lang_parity.mko" -o /tmp/makoc-doc-gate.md >/dev/null
@@ -660,7 +669,9 @@ fn work(n: int) -> int {
 fn main() { print_int(work(500)) }
 EOF
 "$stage3" build /tmp/makoc-drop-stress.mko --emit-obj /tmp/makoc-drop-stress.o >/dev/null
-cc -O2 -fsanitize=address -pthread /tmp/makoc-drop-stress.o "$repo_dir/runtime/selfhost_rt.c" -o /tmp/makoc-drop-stress-asan
+asan_pie_flag=""
+if [[ "$(uname -s)" == "Linux" ]]; then asan_pie_flag="-no-pie"; fi
+cc -O2 $asan_pie_flag -fsanitize=address -pthread /tmp/makoc-drop-stress.o "$repo_dir/runtime/selfhost_rt.c" -o /tmp/makoc-drop-stress-asan
 if [[ "$(/tmp/makoc-drop-stress-asan)" != "2945" ]]; then
   echo "selfhost bootstrap gate: ASan CFG drop stress output mismatch" >&2
   exit 1
