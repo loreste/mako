@@ -622,7 +622,18 @@ fn sh_run_fmt() {
     }
     let formatted = builder_string(sb)
     if check_only {
-        if formatted != src {
+        // Normalize CRLF -> LF for comparison so Windows git checkouts pass --check.
+        let nsb = str_builder()
+        let mut ni = 0
+        while ni < n {
+            let b = str_byte_at(src, ni)
+            if not (b == 13 and ni + 1 < n and str_byte_at(src, ni + 1) == 10) {
+                builder_write_byte(nsb, byte(b))
+            }
+            ni = ni + 1
+        }
+        let src_lf = builder_string(nsb)
+        if formatted != src_lf {
             print("makoc fmt: " + path + " needs formatting")
             exit(1)
         }
