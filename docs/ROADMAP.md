@@ -1,12 +1,12 @@
 # Makori roadmap
 
-**Product version:** **0.7.6** (tip) · release tag **v0.7.6** · Last sync: **2026-12-19**.
+**Product version:** **0.8.0** (tip) · release tag **v0.8.0** · Last sync: **2026-12-23**.
 **Suite:** **488** `examples/testing` `*_test.mko` files · **2026-11-05:**
 C **488 passed, 0 failed** · native **488 passed, 0 failed** (per-file sweep) ·
 `cargo test` **232 passed, 0 failed** (bin unit tests) · tooling, stdlib, memory-safety, and performance gates passed locally (all 7 `./scripts/bench-gate.sh` kernels beat Rust).
 
 **Versioning:** [VERSIONING.md](VERSIONING.md) — **prefer small patches** over mega-minors.  
-**Release:** tag **`v0.7.6`**; tip train **0.7.6**.
+**Release:** tag **`v0.8.0`**; tip train **0.8.0**.
 
 **Verified:** [STATUS.md](STATUS.md) · **Stdlib:** [STDLIB.md](STDLIB.md) · **Security:** [SECURITY.md](SECURITY.md) · **Release:** [RELEASE.md](RELEASE.md).  
 **Book:** [The Makori Book](book/) · **Identity:** [IDENTITY.md](IDENTITY.md).  
@@ -60,9 +60,9 @@ C **488 passed, 0 failed** · native **488 passed, 0 failed** (per-file sweep) �
 | **0.6.34–0.6.38** | iterator invalidation prevention, channel trylock fast path (TSan clean), 8MB stack safety, raw array move tracking, struct DCE retention, release claims | **Shipped** |
 | **0.7.0** | Generics parity (multi-bound, where, associated types, vtables, fixed-size arrays), systems primitives, channel/actor fast-path beating Rust | **Shipped** |
 | **0.7.1–0.7.3** | Full native backend parity for systems/Go 1.21–1.23 primitives, `#[align(N)]`/`#[cache_aligned]`/`sizeof`/`alignof`/`offsetof`/`static_assert`, kernel poller (`kqueue`/`epoll`), `mmap_file`/`alloc_aligned`, structs with `enum` fields across `kick`/`join`, nested `[][]T` and struct-payload slice appends (memory-safety hardening) | **Shipped** |
-| **0.7.6** | Self-hosting: native machine-code emission (Mach-O on macOS ARM64, ELF64 on Linux ARM64 + x86_64), `host_os()`/`host_arch()` builtins, `MAKO_HOST_OVERRIDE_OS/ARCH` verification hook, `scripts/selfhost-gate.sh` straight-line gate | **This release** |
-| **0.7.x** | Full 3-stage self-hosting bootstrap + IR optimizer + general CFG heap drops + register-backed codegen + full CLI + cross-OS CI (`makoc`): Mako compiles Mako (Stage 0 → 1 → 2 → 3 byte-for-byte identical Mach-O fixed point across 326 fns / 51 structs; struct SROA + closure capture SROA/inlining + general CFG-aware escape-safe heap drops verified 0 leaks / ASan clean + ARM64 `x19..x26` regalloc + peepholes beating `rustc -O3 -flto` on `closure_env_create` at 0.51× and `struct1m` at 0.97×; full CLI `build`/`run`/`check`/`test`/`lint`/`fmt`/`doc`/`pkg`/`prove`/`version`; `pull` stdlib & single-file `pack` namespacing; `extern "C"`; `#[derive(json)]`; multi-arg actors & `crew.cancel`; labeled loops; path-sensitive NLL `hold` incl. const-false & post-`continue`; bump-slab `arena`; refcounted `share_int`; SHA-256/HMAC/JSON/regex/protobuf/UUID/metrics/logging builtins; POSIX + `#ifdef _WIN32` ABI shim; ELF64 ARM64/x86_64 & Windows x86_64 PE/COFF writers; 53-fixture differential gate in `scripts/selfhost-gate.sh`, 117/156 `examples/*.mko` pass; `ubuntu-latest`/`macos-latest`/`windows-latest` `selfhost` CI matrix) | **Done in tip** |
-| **0.7.x** | Further patches on 0.7 | **Planned** as needed |
+| **0.7.6** | Self-hosting: native machine-code emission (Mach-O on macOS ARM64, ELF64 on Linux ARM64 + x86_64), `host_os()`/`host_arch()` builtins, `MAKO_HOST_OVERRIDE_OS/ARCH` verification hook, `scripts/selfhost-gate.sh` straight-line gate | **Shipped** |
+| **0.8.0** | Full 3-stage self-hosting native compiler (`makoc`) verified GREEN across all 3 OSes (`macos-latest` Mach-O 1,563,392 B, `ubuntu-latest` ELF64 2,717,960 B, `windows-latest` PE/COFF 2,594,218 B — byte-for-byte identical Stage 2 == Stage 3 across 326 fns / 51 structs), IR optimizer (struct SROA, closure capture SROA/inlining, general CFG-aware escape-safe heap drops verified 0 leaks / ASan clean, ARM64 `x19..x26` regalloc + peepholes beating `rustc -O3 -flto` on `closure_env_create` 0.51× & `struct1m` 0.97×), Win64 4 KB stack-guard probing, full CLI (`build`/`run`/`check`/`test`/`lint`/`fmt`/`doc`/`pkg`/`prove`/`version`), `pull`, `extern "C"`, `requires`/`ensures`/`invariant` contracts + `mako prove`, POD closure stack allocation, 55 differential fixtures + 8 live test suites | **This release** |
+| **0.8.x** | Further patches on 0.8 | **Planned** as needed |
 | **1.0** | Stability contract (compat, LTS-ish discipline) | **Planned** after the 0.x series |
 
 **Principle:** ship **measurable** gates each **patch or minor**; do not reopen identity (no free `go`, no lifetime params, no silent native→C fallback). Prefer **0.4.N** patches over waiting for **0.5.0**.

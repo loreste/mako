@@ -1,6 +1,6 @@
 [package]
 name = "makori"
-version = "0.7.6"
+version = "0.8.0"
 edition = "2021"
 description = "Makori — compiled language for backend development (no GC, native binaries, structured concurrency)"
 license = "MIT"

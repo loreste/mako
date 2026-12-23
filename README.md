@@ -11,7 +11,7 @@ no VM, nothing extra to install next to them at runtime.
 > backward-compatible alias, and the `.mko` file extension is unchanged —
 > existing code requires zero modifications.
 
-**Status: alpha (v0.7.6).** It works, it compiles real programs, people have
+**Status: alpha (v0.8.0).** It works, it compiles real programs, people have
 built things with it. It is not stable. APIs will change, features are missing,
 and there are bugs. If that's fine with you, read on.
 
@@ -191,6 +191,16 @@ message inspection, site history, reports, alerts, and traffic metrics.
 - Package security model is not independently audited
 
 [STATUS.md](docs/STATUS.md) has the full honest list.
+
+## New in 0.8.0
+
+**Self-hosting — full 3-stage native bootstrap across macOS, Linux, and Windows (`makoc`) + contracts (`mako prove`):**
+
+- **Mako compiles Mako (3-stage byte-identical fixed point across all 3 OSes):** `makoc` compiles all 326 functions and 51 structs of `compiler/` directly to native object code with zero Rust/C/Clang/LLVM codegen on the Stage 1+ path. Verified `stage2 == stage3` byte-for-byte identical in GitHub Actions CI across **macOS ARM64 Mach-O** (1,563,392 bytes, ~0.40 s self-compile), **Linux x86_64 ELF64** (2,717,960 bytes, ~0.65 s self-compile), and **Windows x86_64 PE/COFF** (2,594,218 bytes, ~0.81 s self-compile).
+- **IR optimizer, CFG heap drops, and register-backed codegen:** struct SROA, closure capture SROA + direct inlining, general CFG-aware escape-safe heap drop insertion (verified 0 leaks under `leaks --atExit` and clean under ASan), ARM64 `x19..x26` callee-saved register allocation + peepholes (`examples/bench/micro.mko` vs `rustc -O3 -flto`: `closure_env_create` 0.51×, `struct1m` 0.97×), and Win64 4 KB stack-guard probing.
+- **Full CLI & language/stdlib parity:** `makoc build`/`run`/`check`/`test`/`lint --identity`/`fmt --check`/`doc`/`pkg`/`prove`/`version`, `pull` module resolution, `extern "C"` FFI, `#[derive(json)]`, multi-arg actors, `crew`/channels/`select`/`fan`, path-sensitive NLL `hold` checks, bump-slab `arena`, refcounted `share_int`, portable POSIX + `#ifdef _WIN32` runtime shim, 55 differential Stage 0 vs Stage 3 fixtures, and 8 live test suites in `scripts/selfhost-gate.sh`.
+- **Contracts & SMT verification (`requires`, `ensures`, `invariant`, `mako prove`):** function preconditions/postconditions and loop invariants enforced across all backends, plus `mako prove` with `z3` counterexample reporting.
+- **Closure allocation fast path:** stack-allocates environments for non-escaping POD capturing closures.
 
 ## New in 0.7.6
 

@@ -913,7 +913,7 @@ fn main() {
         if cmd == "pkg" { sh_run_pkg(); return }
         if cmd == "prove" { sh_run_prove(); return }
         if cmd == "version" or cmd == "--version" or cmd == "-V" {
-            print("makoc 0.7.6-selfhost (" + host_os() + "/" + host_arch() + ")")
+            print("makoc 0.8.0-selfhost (" + host_os() + "/" + host_arch() + ")")
             return
         }
     }

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
 ### Self-hosting: full 3-stage native bootstrap + IR optimizer + register-backed codegen + CLI + `pull` + `extern "C"` (`makoc`)
 

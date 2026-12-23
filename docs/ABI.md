@@ -1,6 +1,6 @@
 # Makori ABI And Plugin Seed
 
-**Product tip:** **0.7.6**.
+**Product tip:** **0.8.0**.
 
 Makori's current FFI is `extern "C"` plus the runtime C headers. The plugin ABI
 gives native dynamic plugins and future WASM plugins one stable handshake.
