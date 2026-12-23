@@ -534,20 +534,35 @@ full-compiler object emission verified on Linux ARM64 (ELF64), Linux x86_64
   The remaining examples/tests exercise optional heavy-ecosystem bindings
   (HTTP2/gRPC/WebSocket/TLS/SQLite/SMTP/Redis/SIP/Diameter/GPU/WSI/LLM/JPEG/ZIP)
   and deep Stage-0 edge-case suites.
-- **Cross-OS CI**: `.github/workflows/ci.yml` runs the `selfhost` hard-gate
-  matrix across `ubuntu-latest`, `macos-latest`, and `windows-latest` (including
-  Linux `-nostdlib` / `-no-pie` linking and Windows `--backend c` Stage-0
-  bootstrap + native PE/COFF Stage 1→2→3 fixed point).
+- **Cross-OS CI (all 3 platforms GREEN)**: `.github/workflows/ci.yml` runs the
+  `selfhost` hard-gate matrix across `ubuntu-latest`, `macos-latest`, and
+  `windows-latest` — verified **all 3 OSes green** on GitHub Actions run
+  [51368511033](https://github.com/loreste/mako/actions/runs/51368511033)
+  (commit `6577157`):
+  - **macOS ARM64 (Mach-O, `macos-latest`)**: `stage2.o == stage3.o` byte-for-byte
+    identical (**1,563,392 bytes**, 326 fns / 51 structs; Stage 2 self-compiles
+    Stage 3 in ~0.40 s) + full `scripts/selfhost-gate.sh` pass.
+  - **Linux x86_64 (ELF64, `ubuntu-latest`)**: `stage2.o == stage3.o` byte-for-byte
+    identical (**2,717,960 bytes**, 326 fns / 51 structs; Stage 2 self-compiles
+    Stage 3 in ~0.65 s) + full `scripts/selfhost-gate.sh` pass (`-nostdlib` raw-syscall
+    ELF + `-no-pie` linked ELF64 + ASan CFG drop stress).
+  - **Windows x86_64 (PE/COFF, `windows-latest`)**: native Stage 0 → Stage 1 →
+    Stage 2 → Stage 3 (`stage2.obj == stage3.obj` byte-for-byte identical at
+    **2,594,218 bytes**, 326 fns / 51 structs; Stage 2 self-compiles Stage 3 in
+    ~0.81 s; Win64 4 KB stack-guard probing + 64 MiB PE stack reserve + MSVC
+    128-bit divmod), differential smoke check, `makoc check`, `makoc lint --identity`,
+    and CRLF-normalized `makoc fmt --check`.
 
 ## Verification command
 
 Run `./scripts/selfhost-gate.sh` to verify the full frontend, typed-IR,
 verifier, negative diagnostic, syscall-only straight-line/if-else, 3-stage
-bootstrap fixed-point (`stage2.o == stage3.o`), 53-fixture full-language /
-stdlib / concurrency differential suite, `makoc test`, `makoc lint --identity`,
-`makoc fmt --check`, `makoc doc`, `makoc pkg`, `makoc prove`, path-sensitive
-NLL positive & negative `hold` checks, AddressSanitizer CFG heap drop stress
-check, `examples/bench/micro.mko` checksums, and cross-target ELF64 (Linux
-ARM64/x86_64) + PE/COFF (Windows x86_64) full-compiler object emission.
+bootstrap fixed-point (`stage2.o == stage3.o`), 55-fixture full-language /
+stdlib / concurrency differential suite, `makoc test` (8 live `examples/testing/*_test.mko`
+suites), `makoc lint --identity`, `makoc fmt --check`, `makoc doc`, `makoc pkg`,
+`makoc prove`, path-sensitive NLL positive & negative `hold` checks,
+AddressSanitizer CFG heap drop stress check, `examples/bench/micro.mko`
+checksums, and cross-target ELF64 (Linux ARM64/x86_64) + PE/COFF (Windows
+x86_64) full-compiler object emission.
 Run `./scripts/native-compiler-test.sh` before considering a native-compiler
 increment complete.
